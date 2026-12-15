@@ -1,6 +1,8 @@
-import ast
 import importlib.util
 from pathlib import Path
+from time import perf_counter
+
+import pytest
 
 SPEC = importlib.util.spec_from_file_location(
     "no_comments", Path(__file__).resolve().parents[1] / "tools" / "no_comments.py"
@@ -229,20 +231,17 @@ def test_dead_letter_fields_report_one_comment_at_the_definition():
     ]
 
 
-def test_named_sql_fragments_respect_quotes_and_bindings_at_template_creation():
+def test_nested_module_constants_respect_quote_context_and_preserve_origins():
     source = """
-fields = "id, /* key */ name"
+fields: Final = "id, /* key */ name"
 label = "plant -- name"
 identifier = "id /* data */"
-query = f'''SELECT '{label}', "{identifier}", {fields} FROM t /* end */'''
-fields = "other /* unrelated */"
+inner = f"'{label}', {fields}"
+query = f'SELECT {inner}, "{identifier}" FROM t /* end */'
 db.execute(query)
 db.execute(f"SELECT '{fields}'")
-db.execute(f"SELECT 1 -- unused {fields}")
-def lookup(db, fields):
-    db.execute(f"SELECT {fields} FROM t")
 """
-    assert found("a.py", source) == ["/* key */", "/* end */", "-- unused {fields}"]
+    assert found("a.py", source) == ["/* key */", "/* end */"]
 
 
 def test_sql_fragments_can_open_and_close_quotes_across_interpolations():
@@ -283,6 +282,8 @@ db.execute(f"SELECT {fields} FROM t")
 
 def test_sql_templates_preserve_quote_context_and_report_comments_once():
     source = """
+table = "example"
+value = "water"
 schema = f"CREATE TABLE {table} (id INTEGER) -- note"
 query = f"SELECT /* first */ '{value} -- data', '{value} /* data */' FROM t /* last */"
 label = f"temperature {value} -- humidity #1"
@@ -293,49 +294,66 @@ db.execute(query)
 
 
 def test_sql_template_reports_the_comment_after_an_identical_quoted_value():
-    source = """query = f"SELECT '{value} /* same */' FROM t /* same */"\ndb.execute(query)"""
+    source = """value = "x"; query = f"SELECT '{value} /* same */' FROM t /* same */"
+db.execute(query)"""
     start = source.rindex("/* same */")
     assert no_comments.python_comments(source) == [(1, start, start + len("/* same */"))]
 
 
-def test_sql_execution_checks_interpolated_statements_and_skips_bound_data():
-    source = """
-db.execute(f"{verb} IMMEDIATE -- start")
-db.executemany(f"{verb} INTO t VALUES (?) /* batch */", [(f"{name} -- data",)])
-db.executescript(f"{prefix}; COMMIT; -- script {name}")
-"""
-    assert found("a.py", source) == ["-- start", "/* batch */", "-- script {name}"]
-
-
-def test_sql_execution_resolves_named_statements_in_their_scope():
+def test_statements_accept_adjacent_literals_and_module_constants():
     source = """
 START: Final = "BEGIN IMMEDIATE -- begin"
+VERB = "INSERT"
 def transact(db):
     db.execute(START)
-    finish = "COMMIT -- finish"
-    db.executescript(finish)
-    cancel = "ROLLBACK -- cancel"
-    db.execute(cancel)
-    batch: str = f"{verb} INTO t VALUES (?) /* batch */"
-    db.executemany(batch, rows)
-
-def log(db):
-    finish = "COMMIT -- data"
-    db.execute("SELECT ?", (finish,))
+    db.executescript("COMMIT " "-- finish")
+    db.execute(CANCEL)
+    db.executemany(f"{VERB} INTO t " "VALUES (?) /* batch */", rows)
+CANCEL = "ROLLBACK -- cancel"
 """
-    assert found("a.py", source) == ["-- begin", "-- finish", "-- cancel", "/* batch */"]
+    assert found("a.py", source) == ["-- begin", "-- finish", "/* batch */", "-- cancel"]
 
 
-def test_sql_execution_resolves_later_module_constants_unless_shadowed():
+def test_comment_delimiters_split_between_adjacent_literals_keep_distinct_lines():
+    source = r"""import sqlite3
+db = sqlite3.connect(":memory:")
+row = db.execute(
+    "SELECT 1 "
+    "-" "- first\n"
+    "-" "- second\n"
+).fetchone()
+assert row == (1,)
+"""
+    assert [line for line, _, _ in no_comments.python_comments(source)] == [5, 6]
+
+
+def test_escaped_and_split_markers_keep_their_definition_lines():
+    source = r"""START = "-"
+END = "- first\n"
+QUERY = (
+    f"SELECT 1 {START}{END}"
+    "\x2d\x2d second\n"
+    "/" "* third */"
+)
+db.executescript(QUERY)
+"""
+    assert [line for line, _, _ in no_comments.python_comments(source)] == [1, 5, 6]
+
+
+def test_statement_inside_an_outer_f_string_has_its_own_source_location():
+    source = '''message = f"""🌱 {db.execute("SELECT 1 /* note */")}"""'''
+    assert found("a.py", source) == ["/* note */"]
+
+
+def test_comments_are_lexed_in_the_quote_context_of_each_use():
     source = """
-def commit(db, message):
-    db.execute(STMT)
-    db.execute(message)
-
-STMT = "COMMIT -- finish"
-message = "ordinary -- prose"
+fragment = "label -- comment"
+quoted = f"SELECT '{fragment}'"
+db.execute(quoted)
 """
-    assert found("a.py", source) == ["-- finish"]
+    assert found("a.py", source) == []
+    source += 'db.execute(f"SELECT {fragment}")\ndb.execute(quoted)'
+    assert found("a.py", source) == ["-- comment"]
 
 
 def test_select_statements_require_an_execution_site():
@@ -349,228 +367,6 @@ names = "SELECT name /* column */ FROM plants"
     assert found("a.py", source) == ["-- lookup", "/* probe */", "/* column */"]
 
 
-def test_concatenated_and_interpolated_fragments_resolve_transitively():
-    source = """
-db.execute("SELECT 1" + " -- note")
-start = "VACUUM "
-statement = start + "-- cleanup"
-db.execute(statement)
-script = "BEGIN"
-script += " /* transaction */"
-db.executescript(script)
-def outer(db):
-    part = "1" + " /* inner */"
-    fragment = f"{part}"
-    def inner():
-        db.execute(f"SELECT {fragment:}" + " /* last */")
-"""
-    assert found("a.py", source) == [
-        "-- note",
-        "-- cleanup",
-        "/* transaction */",
-        "/* inner */",
-        "/* last */",
-    ]
-
-
-def test_class_constants_resolve_by_class_and_receiver():
-    source = """
-class Queries:
-    STMT = "BEGIN -- start"
-    TABLE = "t /* target */"
-    INSERT = f"INSERT INTO {TABLE}" + " VALUES (?)"
-    def save(self, db, rows):
-        db.executemany(self.INSERT, rows)
-    @classmethod
-    def finish(cls, db):
-        db.executescript(cls.END)
-    END = "COMMIT -- end"
-db.execute(Queries.STMT)
-"""
-    assert found("a.py", source) == ["-- start", "/* target */", "-- end"]
-
-
-def test_unresolved_interpolations_are_opaque_to_the_sql_lexer():
-    source = """
-db.execute(f"SELECT {lookup('-- data')} /* real */")
-db.execute(f"SELECT '{lookup('quote')}' /* after */")
-db.execute(f"SELECT -{value}- x, /{value}* y")
-"""
-    assert found("a.py", source) == ["/* real */", "/* after */"]
-
-
-def test_loop_variables_shadow_labels_in_interpolated_queries():
-    source = """
-table = "Select 24h view -- last week"
-[db.execute(f"SELECT * FROM {table} /* item */") for table in available]
-for table in available:
-    db.execute(f"SELECT * FROM {table} /* query */")
-"""
-    assert found("a.py", source) == ["/* item */", "/* query */"]
-
-
-def test_sibling_branches_do_not_share_statement_or_parameter_bindings():
-    source = """
-stmt = "SELECT 1 -- hidden"
-if show_label:
-    stmt = "Select 24h view -- last week"
-    db.execute("SELECT ?", (stmt,))
-else:
-    db.execute(stmt)
-"""
-    assert found("a.py", source) == ["-- hidden"]
-
-
-def test_statement_after_a_branch_checks_all_reaching_definitions():
-    source = """
-stmt = "SELECT id FROM outbox -- every row"
-if limit:
-    stmt = "SELECT id FROM outbox LIMIT 10"
-db.execute(stmt)
-stmt = "label -- overwritten"
-if active:
-    stmt = "SELECT 1 -- executed"
-else:
-    stmt = "SELECT 2 -- alternate"
-db.execute(stmt)
-try:
-    stmt = "SELECT 3 -- success"
-except ValueError:
-    stmt = "SELECT 4 -- failure"
-db.execute(stmt)
-"""
-    assert found("a.py", source) == [
-        "-- every row",
-        "-- executed",
-        "-- alternate",
-        "-- success",
-        "-- failure",
-    ]
-
-
-def test_branch_bindings_flow_through_concatenations_and_formatted_fragments():
-    source = """
-part = "1 /* default */"
-if flag:
-    part = "2 /* override */"
-statement = "SELECT " + f"{part:s}"
-db.executescript(statement)
-"""
-    assert found("a.py", source) == ["/* default */", "/* override */"]
-
-
-def test_branch_return_does_not_turn_a_bound_label_into_a_statement():
-    source = """
-def run(db, show_label):
-    stmt = "SELECT 1 -- statement"
-    if show_label:
-        stmt = "Select 24h view -- label"
-        return db.execute("SELECT ?", (stmt,))
-    return db.execute(stmt)
-"""
-    assert found("a.py", source) == ["-- statement"]
-
-
-def test_fragments_from_different_arms_are_never_spliced_together():
-    source = """
-if active:
-    prefix, value = "SELECT '", "name -- data'"
-else:
-    prefix, value = "SELECT ", "1 /* real */"
-db.execute(prefix + f"{value}")
-"""
-    assert found("a.py", source) == ["/* real */"]
-
-
-def test_try_bindings_can_reach_handlers_and_finally_even_on_early_exit():
-    source = """
-def run(db):
-    try:
-        stmt = "SELECT 1 -- handler"
-        raise ValueError()
-    except ValueError:
-        db.execute(stmt)
-    try:
-        stmt = "SELECT 2 -- finally"
-        return True
-    finally:
-        db.execute(stmt)
-"""
-    assert found("a.py", source) == ["-- handler", "-- finally"]
-
-
-def test_loop_body_can_execute_a_binding_from_the_previous_iteration():
-    source = """
-stmt = "SELECT 1"
-for item in items:
-    db.execute(stmt)
-    stmt = "SELECT 2 -- next"
-"""
-    assert found("a.py", source) == ["-- next"]
-
-
-def test_loop_match_and_with_bindings_reach_the_following_statement():
-    source = """
-stmt = "SELECT 1 -- initial"
-for item in items:
-    stmt = "SELECT 2 -- item"
-while more():
-    stmt = "SELECT 3 -- repeat"
-match mode:
-    case "refresh":
-        stmt = "SELECT 4 -- refresh"
-db.execute(stmt)
-with connection() as db:
-    stmt = "SELECT 5 -- inside"
-db.execute(stmt)
-"""
-    assert found("a.py", source) == [
-        "-- initial",
-        "-- item",
-        "-- repeat",
-        "-- refresh",
-        "-- inside",
-    ]
-
-
-def test_loop_iterables_are_resolved_before_their_targets_are_bound():
-    source = """
-stmt = "SELECT 1 -- iterable"
-for stmt in db.execute(stmt):
-    pass
-query = "SELECT 2 -- comprehension"
-rows = [query for query in db.execute(query)]
-"""
-    assert found("a.py", source) == ["-- iterable", "-- comprehension"]
-
-
-def test_unpacking_reads_all_values_before_rebinding_and_clears_stale_labels():
-    source = """
-stmt = "Select 24h view -- last week"
-label, stmt = stmt, "SELECT ?"
-db.execute(stmt, (label,))
-label, count = "1", 2
-db.execute(f"SELECT {label}")
-stmt, label = "SELECT ? -- query", "Select 24h view -- last week"
-db.execute(stmt, (label,))
-pair = ["SELECT ? -- nested", "Select 1 -- data"]
-[unused, (stmt, label)] = 1, pair
-db.execute(stmt, (label,))
-stmt, *labels = "SELECT ? -- starred", "title -- data", "value"
-db.execute(stmt, labels[:1])
-"""
-    assert found("a.py", source) == ["-- query", "-- nested", "-- starred"]
-
-
-def test_identity_string_format_preserves_the_fragment_source():
-    source = """
-cols = "1 /* hidden */"
-db.execute(f"SELECT {cols:s}")
-"""
-    start = source.index("/* hidden */")
-    assert no_comments.python_comments(source) == [(2, start, start + len("/* hidden */"))]
-
-
 def test_embedded_sqlite_identifier_quoting_is_separate_from_postgres():
     source = """
 db.execute("SELECT 1 AS [plant's id] -- hidden")
@@ -582,44 +378,161 @@ db.execute("SELECT 1 AS `it``s -- quoted` -- after")
     assert found("a.sql", "SELECT ARRAY[1 /* element */]") == ["/* element */"]
 
 
-def test_unknown_statement_is_unresolved_even_with_literal_parameters():
-    source = """
-def run(db, statement):
-    db.execute(statement, ("SELECT 1 -- data",))
+def assert_unknown(source, lines, tmp_path, monkeypatch, capsys):
+    path = tmp_path / "probe.py"
+    path.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(no_comments, "tracked_files", lambda: [path])
+    assert no_comments.main([]) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        f"{path}:{line}: SQL statement is not statically known" for line in lines
+    ]
+
+
+@pytest.mark.parametrize("jump", ["continue", "break"])
+def test_loop_rebinding_is_unknown(jump, tmp_path, monkeypatch, capsys):
+    source = f"""def run(c, items):
+    s = "SELECT 1"
+    for i in items:
+        if i:
+            s = "SELECT 2 -- hidden"
+            {jump}
+        s = "SELECT 3"
+    c.execute(s)
 """
-    assert not no_comments.sql_statements(ast.parse(source), source)
-    assert found("a.py", source) == []
+    assert_unknown(source, [8], tmp_path, monkeypatch, capsys)
 
 
-def test_unknown_branch_is_not_hidden_by_a_resolved_alternative():
-    source = """
-def run(db, stmt):
-    if active:
-        stmt = "SELECT 1 -- known"
-    db.execute(stmt)
+def test_try_overwrite_is_unknown(tmp_path, monkeypatch, capsys):
+    source = """def risky():
+    raise ValueError
+def run(c):
+    s = "SELECT 1"
+    try:
+        s = "SELECT 2 -- hidden"
+        risky()
+    except ValueError:
+        pass
+    c.execute(s)
 """
-    (result,) = no_comments.sql_statements(ast.parse(source), source).values()
-    assert None in result.alternatives
-    assert found("a.py", source) == ["-- known"]
+    assert_unknown(source, [10], tmp_path, monkeypatch, capsys)
 
 
-def test_every_tracked_python_database_call_has_a_resolved_statement():
-    unresolved = []
-    for path in no_comments.tracked_files():
-        if path.suffix != ".py":
-            continue
-        text = path.read_text(encoding="utf-8")
-        tree = ast.parse(text)
-        resolved = no_comments.sql_statements(tree, text)
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr in {"execute", "executemany", "executescript"}
-                and (node not in resolved or None in resolved[node].alternatives)
-            ):
-                unresolved.append(f"{path}:{node.lineno}: {ast.unparse(node)}")
-    assert not unresolved
+def test_format_spec_is_unknown(tmp_path, monkeypatch, capsys):
+    source = """PART = "x"
+def run(c):
+    c.execute(f"SELECT {PART:>16}")
+"""
+    assert_unknown(source, [3], tmp_path, monkeypatch, capsys)
+
+
+def test_unknown_statements_are_reported_once_at_each_call(tmp_path, monkeypatch, capsys):
+    source = """from elsewhere import imported
+class Queries:
+    SQL = "SELECT 1"
+part = "1 -- unseen"
+def run(db, sql):
+    local = "SELECT 1 -- unseen"
+    db.execute(local)
+    db.execute(sql)
+    db.execute(imported)
+    db.execute(Queries.SQL)
+    db.executemany("INSERT INTO " + "t VALUES (?)", rows)
+    db.executescript("SELECT {}".format(part))
+    db.execute("SELECT %s" % part)
+    db.execute(b"SELECT 1")
+    db.execute(make_sql())
+    db.execute(f"SELECT {part:>16}")
+    db.execute(f"SELECT {part:s}")
+    db.execute(f"SELECT {part:}")
+    db.execute(f"SELECT {part!s}")
+    db.execute(f"SELECT {local}")
+    db.execute(f"SELECT {part.upper()}")
+    db.execute(f"SELECT {part} {sql}")
+    db.execute(f"SELECT {1}")
+    db.execute()
+    db.execute(*args)
+"""
+    assert_unknown(source, range(7, 26), tmp_path, monkeypatch, capsys)
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        'Q = "SELECT 2"',
+        'Q += " LIMIT 1"',
+        "def run(Q): pass",
+        "def run(*, Q): pass",
+        "def run():\n    Q = 'local'",
+        "class C:\n    Q = 'member'",
+        "def Q(): pass",
+        "class Q: pass",
+        "for Q in rows: pass",
+        "with session() as Q: pass",
+        "(Q := 'new')",
+        "[Q for Q in items]",
+        "import Q.submodule",
+        "from m import x as Q",
+        "import other as Q",
+        "try: pass\nexcept Error as Q: pass",
+        "match item:\n    case Q: pass",
+        "match item:\n    case [*Q]: pass",
+        "match item:\n    case {**Q}: pass",
+        "def run():\n    global Q",
+        "def run():\n    nonlocal Q",
+        "del Q",
+        "a, Q = pair",
+        "Q: str",
+    ],
+)
+def test_any_additional_binding_disqualifies_a_constant(binding, tmp_path, monkeypatch, capsys):
+    source = 'Q = "SELECT 1 -- hidden"\nSQL = f"{Q}"\ndb.execute(Q)\ndb.execute(SQL)\n' + binding
+    assert_unknown(source, [3, 4], tmp_path, monkeypatch, capsys)
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        'if active: Q = "SELECT 1"',
+        'for x in xs: Q = "SELECT 1"',
+        'while active: Q = "SELECT 1"',
+        'with session(): Q = "SELECT 1"',
+        'try: Q = "SELECT 1"\nexcept Error: pass',
+        'match mode:\n    case _: Q = "SELECT 1"',
+        'Q = f"{Q}"',
+        'Q = f"{R}"\nR = f"{Q}"',
+        'R = "SELECT 1"\nQ = R',
+        'Q = "SELECT " + "1"',
+        'Q = f"{missing}"',
+    ],
+)
+def test_only_top_level_literal_or_template_assignments_qualify(
+    prefix, tmp_path, monkeypatch, capsys
+):
+    source = prefix + "\ndb.execute(Q)"
+    assert_unknown(source, [source.count("\n") + 1], tmp_path, monkeypatch, capsys)
+
+
+def test_two_hundred_branches_are_checked_without_enumerating_paths(tmp_path, monkeypatch, capsys):
+    source = 'sql = "SELECT 1"\n'
+    source += "".join(f'if flag{i}: sql = sql + " "\n' for i in range(200))
+    source += "db.execute(sql)"
+    start = perf_counter()
+    assert_unknown(source, [202], tmp_path, monkeypatch, capsys)
+    assert perf_counter() - start < 0.8
+
+
+def test_repeated_and_deep_constants_do_not_expand_exponentially():
+    source = 'Q0 = "1 /* note */"\n'
+    source += "".join(f'Q{i + 1} = f"{{Q{i}}}{{Q{i}}}"\n' for i in range(1200))
+    source += 'db.execute(f"SELECT {Q1200}")'
+    start = perf_counter()
+    assert found("a.py", source) == ["/* note */"]
+    assert perf_counter() - start < 0.8
+
+
+def test_all_tracked_python_sql_statements_are_static_and_comment_free(capsys):
+    assert no_comments.main([]) == 0
+    assert capsys.readouterr().out == ""
 
 
 def test_exported_requirements_only_have_a_generated_header():

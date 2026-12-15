@@ -6,11 +6,10 @@ import re
 import subprocess
 import sys
 import tokenize
-from collections import ChainMap
-from collections.abc import Callable
-from copy import deepcopy
+from collections import Counter
+from contextlib import suppress
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
 
 ALLOWED_PYTHON = re.compile(
     r"# (?:noqa:\s*[A-Z]+\d+(?:,\s*[A-Z]+\d+)*|type: ignore\[[\w-]+(?:,\s*[\w-]+)*\])\s*"
@@ -18,360 +17,317 @@ ALLOWED_PYTHON = re.compile(
 HASH_LANGUAGES = {".toml", ".yml", ".yaml"}
 FIXABLE = {".py"} | HASH_LANGUAGES
 EXECUTE = {"execute", "executemany", "executescript"}
+UNKNOWN_SQL = "SQL statement is not statically known"
 
 
-class _Choice(NamedTuple):
-    branch: object
-    arms: tuple[Binding, ...]
-
-
-if TYPE_CHECKING:
-    Binding = ast.expr | ast.ClassDef | _Choice | None
-Bindings = ChainMap[str, "Binding"]
-
-
-def _transform(
-    value: Binding, operation: Callable[[ast.expr | ast.ClassDef | None], Binding]
-) -> Binding:
-    if isinstance(value, _Choice):
-        return _Choice(value.branch, tuple(_transform(arm, operation) for arm in value.arms))
-    return operation(value)
-
-
-def _merge(names: Bindings, paths: list[Bindings]) -> bool:
-    if not paths:
-        return False
-    branch = object()
-    for key in set().union(*(path.maps[0] for path in paths)):
-        arms = tuple(path.get(key) for path in paths)
-        names[key] = arms[0] if all(arm is arms[0] for arm in arms) else _Choice(branch, arms)
-    return True
-
-
-def _references(tree: ast.Module) -> dict[ast.expr, Binding]:
-    references: dict[ast.expr, Binding] = {}
-    members: dict[ast.ClassDef, dict[str, Binding]] = {}
-
-    def bind(target: ast.expr, value: Binding, names: Bindings) -> None:
-        if isinstance(target, ast.Name):
-            names[target.id] = value
-        elif isinstance(target, ast.Starred):
-            bind(target.value, None, names)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            star = next(
-                (i for i, item in enumerate(target.elts) if isinstance(item, ast.Starred)), None
-            )
-
-            def element(source, index):
-                if not isinstance(source, (ast.Tuple, ast.List)):
-                    return None
-                if star is not None and index > star:
-                    index -= len(target.elts)
-                if not -len(source.elts) <= index < len(source.elts):
-                    return None
-                item = source.elts[index]
-                return references.get(item, item)
-
-            for i, item in enumerate(target.elts):
-                bind(item, _transform(value, lambda arm, index=i: element(arm, index)), names)
-
-    def scope(root: ast.AST, bindings: Bindings) -> None:
-        functions = []
-
-        def block(body: list[ast.stmt], names: Bindings, owner: ast.ClassDef | None) -> bool:
-            return all(visit(child, names, owner) for child in body)
-
-        def visit(node: ast.AST, names: Bindings, owner: ast.ClassDef | None = None) -> bool:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                functions.append((node, owner))
-                if not isinstance(node, ast.Lambda):
-                    names[node.name] = None
-                return True
-            if isinstance(node, ast.ClassDef):
-                body = names.new_child()
-                block(node.body, body, node)
-                members[node] = body.maps[0]
-                names[node.name] = node
-                return True
-            if isinstance(node, ast.If):
-                visit(node.test, names, owner)
-                paths = []
-                for arm in (node.body, node.orelse):
-                    branch = names.copy()
-                    if block(arm, branch, owner):
-                        paths.append(branch)
-                return _merge(names, paths)
-            if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-                visit(node.test if isinstance(node, ast.While) else node.iter, names, owner)
-                body = names.copy()
-                if not isinstance(node, ast.While):
-                    bind(node.target, None, body)
-                if any(
-                    isinstance(child, ast.Call)
-                    and isinstance(child.func, ast.Attribute)
-                    and child.func.attr in EXECUTE
-                    for stmt in node.body
-                    for child in ast.walk(stmt)
-                ):
-                    previous = body.copy()
-                    if block(deepcopy(node.body), previous, owner):
-                        _merge(body, [body, previous])
-                        if not isinstance(node, ast.While):
-                            bind(node.target, None, body)
-                if block(node.body, body, owner):
-                    _merge(names, [names, body])
-                return block(node.orelse, names, owner)
-            if isinstance(node, (ast.With, ast.AsyncWith)):
-                for item in node.items:
-                    visit(item.context_expr, names, owner)
-                    if item.optional_vars:
-                        bind(item.optional_vars, None, names)
-                return block(node.body, names, owner)
-            if isinstance(node, ast.Try) or (
-                hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)
-            ):
-                paths = []
-                success = names.copy()
-                completed = block(node.body, success, owner)
-                exceptional = success.copy()
-                if completed:
-                    _merge(exceptional, [names, success])
-                    if block(node.orelse, success, owner):
-                        paths.append(success)
-                for handler in node.handlers:
-                    branch = exceptional.copy()
-                    if handler.name:
-                        branch[handler.name] = None
-                    if block(handler.body, branch, owner):
-                        paths.append(branch)
-                if not paths:
-                    block(node.finalbody, success, owner)
-                    return False
-                _merge(names, paths)
-                return block(node.finalbody, names, owner)
-            if hasattr(ast, "Match") and isinstance(node, ast.Match):
-                visit(node.subject, names, owner)
-                paths = []
-                for case in node.cases:
-                    branch = names.copy()
-                    for capture in ast.walk(case.pattern):
-                        if isinstance(capture, (ast.MatchAs, ast.MatchStar)) and capture.name:
-                            branch[capture.name] = None
-                    if case.guard:
-                        visit(case.guard, branch, owner)
-                    if block(case.body, branch, owner):
-                        paths.append(branch)
-                    if (
-                        isinstance(case.pattern, ast.MatchAs)
-                        and case.pattern.pattern is None
-                        and not case.guard
-                    ):
-                        break
-                else:
-                    paths.append(names)
-                return _merge(names, paths)
-            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-                names = names.new_child()
-                for generator in node.generators:
-                    visit(generator.iter, names, owner)
-                    bind(generator.target, None, names)
-                    for condition in generator.ifs:
-                        visit(condition, names, owner)
-                for child in ast.iter_child_nodes(node):
-                    if not isinstance(child, ast.comprehension):
-                        visit(child, names, owner)
-                return True
-            for child in ast.iter_child_nodes(node):
-                visit(child, names, owner)
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-                references[node] = names.get(node.id)
-            elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
-                references[node] = _transform(
-                    references.get(node.value),
-                    lambda cls: (
-                        members[cls].get(node.attr) if isinstance(cls, ast.ClassDef) else None
-                    ),
-                )
-            elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-                names[node.target.id] = _transform(
-                    names.get(node.target.id),
-                    lambda left: (
-                        ast.BinOp(left=left, op=node.op, right=node.value)
-                        if isinstance(left, ast.expr)
-                        else None
-                    ),
-                )
-            elif (
-                isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
-                and node.value is not None
-            ):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for target in targets:
-                    bind(target, references.get(node.value, node.value), names)
-            return not isinstance(node, (ast.Return, ast.Raise))
-
-        for child in ast.iter_child_nodes(root):
-            visit(child, bindings)
-        for function, owner in functions:
-            local = bindings.new_child()
-            args = function.args
-            for arg in ast.iter_child_nodes(args):
-                if isinstance(arg, ast.arg):
-                    local[arg.arg] = None
-            positional = args.posonlyargs + args.args
-            if owner and positional and positional[0].arg in {"self", "cls"}:
-                local[positional[0].arg] = owner
-            scope(function, local)
-
-    scope(tree, ChainMap())
-    return references
-
-
-class _Statement(NamedTuple):
-    node: ast.expr
-    sql: str
-    original: str
-    substitutions: list[tuple[int, int, _Statement]]
-    alternatives: tuple[_Statement | None, ...] = ()
-
-    def origin(self, start: int, end: int) -> tuple[ast.expr, str, int, int]:
-        for position, width, fragment in reversed(self.substitutions):
-            if position >= end:
-                continue
-            size = len(fragment.sql)
-            if position <= start < position + size:
-                return fragment.origin(start - position, min(end - position, size))
-            if start >= position + size:
-                start += width - size
-            end = max(position, end - size) + width
-        return self.node, self.original, start, end
-
-
-def _string_interpolation(part: ast.FormattedValue) -> bool:
-    if part.conversion not in {-1, ord("s")}:
-        return False
-    if part.format_spec is None:
-        return True
-    return all(
-        isinstance(item, ast.Constant) and item.value == "s" for item in part.format_spec.values
-    )
-
-
-def sql_statements(tree: ast.Module, text: str) -> dict[ast.Call, _Statement]:
-    references = _references(tree)
-
-    def resolve(expression: ast.expr) -> _Statement | None:
-        node = references.get(expression, expression)
-        while isinstance(node, _Choice):
-            if node.branch not in selected:
-                for i in range(1, len(node.arms)):
-                    pending.append({**selected, node.branch: i})
-                selected[node.branch] = 0
-            node = node.arms[selected[node.branch]]
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            return _Statement(node, node.value, node.value, [])
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            left = resolve(node.left)
-            right = resolve(node.right)
-            if left is None or right is None:
-                return None
-            return _Statement(
-                node, left.sql + right.sql, "", [(0, 0, left), (len(left.sql), 0, right)]
-            )
-        if not isinstance(node, ast.JoinedStr):
-            return None
-        sql = []
-        original = []
-        substitutions = []
-        position = 0
-        for part in node.values:
-            if isinstance(part, ast.Constant):
-                source = value = part.value
-            else:
-                source = ast.get_source_segment(text, part)
-                fragment = resolve(part.value) if _string_interpolation(part) else None
-                if fragment is None:
-                    value = "?" * len(source)
-                else:
-                    substitutions.append((position, len(source), fragment))
-                    value = fragment.sql
-            sql.append(value)
-            original.append(source)
-            position += len(value)
-        return _Statement(node, "".join(sql), "".join(original), substitutions)
-
-    statements = {}
+def _bindings(tree: ast.Module) -> Counter[str]:
+    counts: Counter[str] = Counter()
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in EXECUTE
-            and node.args
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            counts[node.id] += 1
+        elif isinstance(node, ast.arg):
+            counts[node.arg] += 1
+        elif isinstance(node, ast.alias):
+            counts[node.asname or node.name.partition(".")[0]] += 1
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            counts.update(node.names)
+        elif isinstance(getattr(node, "name", None), str):
+            counts[node.name] += 1
+        elif hasattr(ast, "MatchMapping") and isinstance(node, ast.MatchMapping) and node.rest:
+            counts[node.rest] += 1
+    return counts
+
+
+def _parts(node: ast.expr) -> list[ast.Constant | str] | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node]
+    if not isinstance(node, ast.JoinedStr):
+        return None
+    parts = []
+    for part in node.values:
+        if isinstance(part, ast.Constant):
+            parts.append(part)
+        elif (
+            isinstance(part, ast.FormattedValue)
+            and isinstance(part.value, ast.Name)
+            and part.conversion == -1
+            and part.format_spec is None
         ):
-            first = None
-            alternatives = []
-            pending: list[dict[object, int]] = [{}]
-            while pending:
-                selected = pending.pop()
-                statement = resolve(node.args[0])
-                if first is None and statement is not None:
-                    first = statement
-                else:
-                    alternatives.append(statement)
-            if first is not None:
-                statements[node] = first._replace(alternatives=tuple(alternatives))
-    return statements
+            parts.append(part.value.id)
+        else:
+            return None
+    return parts
 
 
-def _source_range(source: str, value: str, start: int, end: int) -> tuple[int, int]:
-    content = source.find(value)
-    if content >= 0:
-        return content + start, content + end
-    comment = value[start:end]
-    marker = comment[:2]
-    cursor = 0
-    for _ in range(value.count(marker, 0, start) + 1):
-        index = source.find(marker, cursor)
-        if index < 0:
-            return 0, len(source)
-        cursor = index + len(marker)
-    limit = min(len(source), index + len(comment))
-    while cursor < limit and source[cursor] == comment[cursor - index]:
-        cursor += 1
-    return index, cursor
+def _constants(tree: ast.Module) -> dict[str, ast.expr]:
+    counts = _bindings(tree)
+    candidates = {}
+    dependencies = TopologicalSorter()
+    for stmt in tree.body:
+        if not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or stmt.value is None:
+            continue
+        parts = _parts(stmt.value)
+        if parts is None:
+            continue
+        dependencies.add(stmt.value, *(part for part in parts if isinstance(part, str)))
+        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+        for target in targets:
+            if isinstance(target, ast.Name) and counts[target.id] == 1:
+                candidates[target.id] = stmt.value
+                dependencies.add(target.id, stmt.value)
+    with suppress(CycleError):
+        dependencies.prepare()
+    known = {}
+    valid = set()
+    while dependencies.is_active():
+        ready = dependencies.get_ready()
+        for item in ready:
+            if isinstance(item, str):
+                if candidates.get(item) in valid:
+                    known[item] = candidates[item]
+            elif all(not isinstance(part, str) or part in known for part in _parts(item)):
+                valid.add(item)
+        dependencies.done(*ready)
+    return known
+
+
+def _statements(tree: ast.Module, constants: dict[str, ast.expr]):
+    for call in ast.walk(tree):
+        if not (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr in EXECUTE
+        ):
+            continue
+        arg = call.args[0] if call.args else None
+        if isinstance(arg, ast.Name):
+            yield call, constants.get(arg.id)
+            continue
+        parts = _parts(arg) if arg is not None else None
+        if parts is None or any(isinstance(part, str) and part not in constants for part in parts):
+            yield call, None
+        else:
+            yield call, arg
+
+
+def _sqlite_chunk(text: str, state: str) -> tuple[str, list[tuple[int, int]]]:
+    spans = []
+    i = 0
+    start = None
+    if state in ("-", "/"):
+        pair = state + text[0]
+        if pair in ("--", "/*"):
+            state = pair
+            i = 1
+        else:
+            state = ""
+    while i < len(text):
+        c = text[i]
+        if state == "--":
+            if c == "\n":
+                if start is not None:
+                    spans.append((start, i))
+                start = None
+                state = ""
+        elif state in ("/*", "*"):
+            if state == "*" and c == "/":
+                if start is not None:
+                    spans.append((start, i + 1))
+                start = None
+                state = ""
+            else:
+                state = "*" if c == "*" else "/*"
+        elif state:
+            if c == state:
+                state = ""
+        elif c == "[":
+            state = "]"
+        elif c in "\"'`":
+            state = c
+        elif text.startswith(("--", "/*"), i):
+            start = i
+            state = text[i : i + 2]
+            i += 1
+        elif i + 1 == len(text) and c in "-/":
+            state = c
+        i += 1
+    if start is not None:
+        spans.append((start, len(text)))
+    return state, spans
+
+
+def _sql_spans(roots: set[ast.expr], constants: dict[str, ast.expr]):
+    children = {}
+    first = {}
+    for node in dict.fromkeys([*constants.values(), *roots]):
+        parts = []
+        for part in _parts(node):
+            if isinstance(part, str):
+                part = constants[part]
+            if isinstance(part, ast.Constant):
+                first[part] = part.value[:1]
+            if first[part]:
+                parts.append(part)
+        children[node] = parts
+        first[node] = first[parts[0]] if parts else ""
+
+    cache = {}
+    for root in roots:
+        state = ""
+        previous = None
+        stack = [root]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, tuple):
+                cache[item] = state, previous
+                continue
+            if not first[item]:
+                continue
+            if state in ("-", "/") and state + first[item] in ("--", "/*"):
+                end = len(previous.value)
+                yield previous, end - 1, end
+            key = (item, state)
+            if key in cache:
+                state, previous = cache[key]
+            elif isinstance(item, ast.Constant):
+                state, spans = _sqlite_chunk(item.value, state)
+                for start, end in spans:
+                    yield item, start, end
+                previous = item
+                cache[key] = state, previous
+            else:
+                stack.append(key)
+                stack.extend(reversed(children[item]))
+
+
+_LITERAL_START = re.compile(r"""(?i)([frub]*)('{3}|"{3}|'|")""")
+_ESCAPE = re.compile(r"""\\(?:[0-7]{1,3}|x..|u....|U........|N\{[^}]+\}|[abfnrtv'"\\]|\n)""")
+
+
+def _literal_positions(tokens, indices, text, start, stop):
+    if start not in indices:
+        fragment = "(" + text[start:stop] + ")"
+        offsets = [start - 1]
+        for line in fragment.split("\n"):
+            offsets.append(offsets[-1] + len(line) + 1)
+        tokens = [
+            (token, offsets[token.start[0] - 1] + token.start[1])
+            for token in tokenize.generate_tokens(io.StringIO(fragment).readline)
+        ]
+        index = 0
+    else:
+        index = indices[start]
+    raw = False
+    while index < len(tokens):
+        token, start = tokens[index]
+        index += 1
+        if start >= stop:
+            break
+        kind = tokenize.tok_name[token.type]
+        formatted = False
+        content = token.string
+        if kind == "FSTRING_START":
+            raw = "r" in content.lower()
+            continue
+        if kind == "STRING":
+            prefix, quote = _LITERAL_START.match(content).groups()
+            raw = "r" in prefix.lower()
+            formatted = "f" in prefix.lower()
+            skip = len(prefix) + len(quote)
+            start += skip
+            content = content[skip : -len(quote)]
+        elif kind != "FSTRING_MIDDLE":
+            continue
+        limit = start + len(content)
+        i = 0
+        while i < len(content):
+            begin = i
+            if not raw and content[i] == "\\" and (escape := _ESCAPE.match(content, i)):
+                i = escape.end()
+                if content[begin + 1] == "\n":
+                    continue
+            elif formatted and content.startswith(("{{", "}}"), i):
+                i += 2
+            elif formatted and content[i] == "{":
+                i = content.index("}", i) + 1
+                continue
+            else:
+                i += 1
+            yield start + begin, start + i, limit
 
 
 def python_comments(text: str, *, include_sql: bool = True) -> list[tuple[int, int, int]]:
-    found = []
-    lines = text.splitlines(keepends=True)
+    lines = text.split("\n")
     offsets = [0]
     for line in lines:
-        offsets.append(offsets[-1] + len(line))
-    for tok in tokenize.generate_tokens(io.StringIO(text).readline):
-        if tok.type != tokenize.COMMENT:
+        offsets.append(offsets[-1] + len(line) + 1)
+    tokens = []
+    indices = {}
+    found = {}
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        row, col = token.start
+        start = offsets[row - 1] + col
+        indices[start] = len(tokens)
+        tokens.append((token, start))
+        if token.type != tokenize.COMMENT:
             continue
-        if tok.start[0] == 1 and tok.string.startswith("#!"):
+        if row == 1 and token.string.startswith("#!"):
             continue
-        if ALLOWED_PYTHON.fullmatch(tok.string):
-            continue
-        start = offsets[tok.start[0] - 1] + tok.start[1]
-        found.append((tok.start[0], start, start + len(tok.string)))
+        if not ALLOWED_PYTHON.fullmatch(token.string):
+            found[start] = start + len(token.string)
     if not include_sql:
-        return found
-    statements = sql_statements(ast.parse(text), text)
-    for statement in (
-        variant for first in statements.values() for variant in (first, *first.alternatives)
-    ):
+        return [(t.start[0], pos, found[pos]) for t, pos in tokens if pos in found]
+
+    columns = {}
+
+    def offset(row, byte):
+        line = lines[row - 1]
+        if not line.isascii():
+            if row not in columns:
+                mapping = {0: 0}
+                cursor = 0
+                for i, char in enumerate(line):
+                    cursor += len(char.encode())
+                    mapping[cursor] = i + 1
+                columns[row] = mapping
+            byte = columns[row][byte]
+        return offsets[row - 1] + byte
+
+    tree = ast.parse(text)
+    constants = _constants(tree)
+    roots = set()
+    unknown = Counter()
+    for call, statement in _statements(tree, constants):
         if statement is None:
+            unknown[offset(call.lineno, call.col_offset)] += 1
+        else:
+            roots.add(statement)
+
+    spans = {}
+    for literal, start, end in _sql_spans(roots, constants):
+        spans.setdefault(literal, set()).add((start, end))
+    for node in roots.union(constants.values()):
+        parts = [part for part in _parts(node) if isinstance(part, ast.Constant)]
+        if not any(part in spans for part in parts):
             continue
-        for _, start, end in sql_comments(statement.sql, sqlite=True):
-            origin, value, start, end = statement.origin(start, end)
-            line = lines[origin.lineno - 1]
-            base = offsets[origin.lineno - 1] + len(line.encode()[: origin.col_offset].decode())
-            source = ast.get_source_segment(text, origin)
-            left, right = _source_range(source, value, start, end)
-            found.append(_span(text, base + left, base + right))
-    return sorted(set(found))
+        start = offset(node.lineno, node.col_offset)
+        stop = offset(node.end_lineno, node.end_col_offset)
+        positions = list(_literal_positions(tokens, indices, text, start, stop))
+        base = 0
+        for part in parts:
+            for left, right in spans.get(part, ()):
+                begin, _, limit = positions[base + left]
+                end = positions[base + right - 1][1]
+                found[begin] = min(end, limit)
+            base += len(part.value)
+    result = []
+    for row in range(1, len(lines) + 1):
+        for pos in range(offsets[row - 1], offsets[row]):
+            if pos in found:
+                result.append((row, pos, found[pos]))
+            if pos in unknown:
+                result.extend([(row, pos, pos)] * unknown[pos])
+    return result
 
 
 def _dollar_tag(text: str, i: int) -> str | None:
@@ -383,9 +339,9 @@ def _dollar_tag(text: str, i: int) -> str | None:
     return None
 
 
-def _quoted_end(text: str, i: int, end: int, *, sqlite: bool = False) -> int | None:
+def _quoted_end(text: str, i: int, end: int) -> int | None:
     quote = text[i]
-    escapes = not sqlite and quote == "'" and i > 0 and text[i - 1] in "eE"
+    escapes = quote == "'" and i > 0 and text[i - 1] in "eE"
     j = i + 1
     while j < end:
         if text[j] == quote:
@@ -443,17 +399,15 @@ def _dollar_body_comments(text: str, start: int, end: int) -> list[tuple[int, in
     return found
 
 
-def sql_comments(text: str, *, sqlite: bool = False) -> list[tuple[int, int, int]]:
+def sql_comments(text: str) -> list[tuple[int, int, int]]:
     found = []
     i = 0
     n = len(text)
     while i < n:
         c = text[i]
-        if sqlite and c == "[":
-            i = text.find("]", i + 1) + 1 or n
-        elif c in "\"'" or (sqlite and c == "`"):
-            i = _quoted_end(text, i, n, sqlite=sqlite) or n
-        elif not sqlite and c == "$" and (tag := _dollar_tag(text, i)):
+        if c in "\"'":
+            i = _quoted_end(text, i, n) or n
+        elif c == "$" and (tag := _dollar_tag(text, i)):
             body = i + len(tag)
             close = text.find(tag, body)
             body_end = n if close < 0 else close
@@ -464,11 +418,7 @@ def sql_comments(text: str, *, sqlite: bool = False) -> list[tuple[int, int, int
             found.append(_span(text, i, stop))
             i = stop
         elif text.startswith("/*", i):
-            if sqlite:
-                close = text.find("*/", i + 2)
-                stop = n if close < 0 else close + 2
-            else:
-                stop = _block_end(text, i, n)
+            stop = _block_end(text, i, n)
             found.append(_span(text, i, stop))
             i = stop
         else:
@@ -549,7 +499,10 @@ def main(argv: list[str]) -> int:
         spans = comments_in(path, text)
         failures += len(spans)
         for line, start, end in spans:
-            print(f"{path}:{line}: comment not allowed: {text[start:end][:80]}")
+            if start == end:
+                print(f"{path}:{line}: {UNKNOWN_SQL}")
+            else:
+                print(f"{path}:{line}: comment not allowed: {text[start : min(end, start + 80)]}")
     return 1 if failures else 0
 
 

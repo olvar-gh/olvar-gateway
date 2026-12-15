@@ -8,6 +8,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Each release is 
 ### Fixed
 
 - New SQLite outbox and dead-letter tables omit SQL comments without changing their columns.
+- The Python comment checker now requires static SQL statements and reports comments at their source.
 - Plant replies and fallbacks count Unicode code points so text limits never split a surrogate pair.
 
 ## [0.2.0] - 2026-12-14

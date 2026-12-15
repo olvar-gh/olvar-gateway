@@ -94,7 +94,10 @@ def test_stored_schema_has_original_columns_and_no_comments(outbox, table):
                 (20, "dead_at_us", "INTEGER", 1, None, 0),
             ]
         )
-    assert outbox._db.execute(f"PRAGMA table_info({table})").fetchall() == expected
+        columns = outbox._db.execute("PRAGMA table_info(dead_letter)")
+    else:
+        columns = outbox._db.execute("PRAGMA table_info(outbox)")
+    assert columns.fetchall() == expected
     (sql,) = outbox._db.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
     ).fetchone()
