@@ -158,6 +158,78 @@ db.executescript("BEGIN; COMMIT; -- script")
     ]
 
 
+def test_outbox_sql_comments_after_interpolation_are_reported_at_their_source():
+    path = Path(__file__).resolve().parents[1] / "src" / "olvar_gateway" / "buffer.py"
+    source = path.read_text(encoding="utf-8")
+    source = source.replace(
+        "outbox (device_id, boot_id, seq);", "outbox (/* key */ device_id, boot_id, seq);"
+    )
+    source = source.replace(
+        "WHERE recorded_at_us IS NULL;", "WHERE recorded_at_us IS NULL; -- unsynced rows"
+    )
+    source = source.replace("{_FIELDS}, ?, ?", "{_FIELDS}, /* values */ ?, ?")
+    expected = []
+    for comment in ("/* key */", "-- unsynced rows", "/* values */"):
+        start = source.index(comment)
+        expected.append((source.count("\n", 0, start) + 1, start, start + len(comment)))
+    assert no_comments.comments_in(path, source) == expected
+
+
+def test_sql_templates_preserve_quote_context_and_report_comments_once():
+    source = """
+schema = f"CREATE TABLE {table} (id INTEGER) -- note"
+query = f"SELECT /* first */ '{value} -- data', '{value} /* data */' FROM t /* last */"
+label = f"temperature {value} -- humidity #1"
+"""
+    assert found("a.py", source) == ["-- note", "/* first */", "/* last */"]
+
+
+def test_sql_template_reports_the_comment_after_an_identical_quoted_value():
+    source = """query = f"SELECT '{value} /* same */' FROM t /* same */" """
+    start = source.rindex("/* same */")
+    assert no_comments.python_comments(source) == [(1, start, start + len("/* same */"))]
+
+
+def test_sql_execution_checks_interpolated_statements_and_skips_bound_data():
+    source = """
+db.execute(f"{verb} IMMEDIATE -- start")
+db.executemany(f"{verb} INTO t VALUES (?) /* batch */", [(f"{name} -- data",)])
+db.executescript(f"{prefix}; COMMIT; -- script {name}")
+"""
+    assert found("a.py", source) == ["-- start", "/* batch */", "-- script {name}"]
+
+
+def test_sql_execution_resolves_named_statements_in_their_scope():
+    source = """
+START: Final = "BEGIN IMMEDIATE -- begin"
+def transact(db):
+    db.execute(START)
+    finish = "COMMIT -- finish"
+    db.executescript(finish)
+    cancel = "ROLLBACK -- cancel"
+    db.execute(cancel)
+    batch: str = f"{verb} INTO t VALUES (?) /* batch */"
+    db.executemany(batch, rows)
+
+def log(db):
+    finish = "COMMIT -- data"
+    db.execute("SELECT ?", (finish,))
+"""
+    assert found("a.py", source) == ["-- begin", "-- finish", "-- cancel", "/* batch */"]
+
+
+def test_sql_execution_resolves_later_module_constants_unless_shadowed():
+    source = """
+def commit(db, message):
+    db.execute(STMT)
+    db.execute(message)
+
+STMT = "COMMIT -- finish"
+message = "ordinary -- prose"
+"""
+    assert found("a.py", source) == ["-- finish"]
+
+
 def test_select_statements_are_recognized_outside_calls():
     source = """
 query = "SELECT t.id, t.name FROM plants t -- lookup"

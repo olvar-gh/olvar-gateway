@@ -39,6 +39,53 @@ def _sql_literal_comments(sql: str, *, executed: bool) -> list[tuple[int, int, i
     return spans if SQL_START.match(" ".join(parts).lstrip()) else []
 
 
+def _executed_statements(tree: ast.Module) -> set[ast.expr]:
+    statements = set()
+    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+
+    def visit(node: ast.AST, bindings: dict[str, ast.expr]) -> None:
+        if isinstance(node, ast.arg):
+            bindings.pop(node.arg, None)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    bindings[target.id] = node.value
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"execute", "executemany", "executescript"}
+            and node.args
+        ):
+            arg = node.args[0]
+            statements.add(bindings.get(arg.id, arg) if isinstance(arg, ast.Name) else arg)
+        nested = []
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, scopes):
+                nested.append(child)
+            else:
+                visit(child, bindings)
+        for scope in nested:
+            visit(scope, bindings.copy())
+
+    visit(tree, {})
+    return statements
+
+
+def _sql_template(text: str, node: ast.JoinedStr) -> tuple[str, str]:
+    sql = []
+    original = []
+    for part in node.values:
+        if isinstance(part, ast.Constant):
+            sql.append(part.value)
+            original.append(part.value)
+        else:
+            expression = ast.get_source_segment(text, part)
+            sql.append("0" * len(expression))
+            original.append(expression)
+    return "".join(sql), "".join(original)
+
+
 def python_comments(text: str, *, include_sql: bool = True) -> list[tuple[int, int, int]]:
     found = []
     lines = text.splitlines(keepends=True)
@@ -57,27 +104,33 @@ def python_comments(text: str, *, include_sql: bool = True) -> list[tuple[int, i
     if not include_sql:
         return found
     tree = ast.parse(text)
-    statements = {
-        call.args[0]
-        for call in ast.walk(tree)
-        if isinstance(call, ast.Call)
-        and isinstance(call.func, ast.Attribute)
-        and call.func.attr in {"execute", "executemany", "executescript"}
-        and call.args
+    statements = _executed_statements(tree)
+    fragments = {
+        part for node in ast.walk(tree) if isinstance(node, ast.JoinedStr) for part in node.values
     }
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+        if isinstance(node, ast.JoinedStr):
+            sql, original = _sql_template(text, node)
+        elif (
+            isinstance(node, ast.Constant) and isinstance(node.value, str) and node not in fragments
+        ):
+            sql = original = node.value
+        else:
             continue
-        sql = node.value
         spans = _sql_literal_comments(sql, executed=node in statements)
         if not spans:
             continue
         line = lines[node.lineno - 1]
         base = offsets[node.lineno - 1] + len(line.encode()[: node.col_offset].decode())
         source = ast.get_source_segment(text, node)
+        content = source.find(original)
+        if content >= 0:
+            base += content
+            found.extend(_span(text, base + start, base + end) for _, start, end in spans)
+            continue
         cursor = 0
         for _, start, end in spans:
-            comment = sql[start:end]
+            comment = original[start:end]
             index = source.find(comment, cursor)
             if index < 0:
                 found.append(_span(text, base, base + len(source)))
