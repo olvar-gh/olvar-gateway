@@ -175,6 +175,69 @@ def test_outbox_sql_comments_after_interpolation_are_reported_at_their_source():
     assert no_comments.comments_in(path, source) == expected
 
 
+def test_dead_letter_fields_report_one_comment_at_the_definition():
+    path = Path(__file__).resolve().parents[1] / "src" / "olvar_gateway" / "buffer.py"
+    source = path.read_text(encoding="utf-8").replace(
+        '"device_id, boot_id, seq,', '"device_id, /* key */ boot_id, seq,', 1
+    )
+    start = source.index("/* key */")
+    assert no_comments.comments_in(path, source) == [
+        (source.count("\n", 0, start) + 1, start, start + len("/* key */"))
+    ]
+
+
+def test_named_sql_fragments_respect_quotes_and_bindings_at_template_creation():
+    source = """
+fields = "id, /* key */ name"
+label = "plant -- name"
+identifier = "id /* data */"
+query = f'''SELECT '{label}', "{identifier}", {fields} FROM t /* end */'''
+fields = "other /* unrelated */"
+db.execute(query)
+db.execute(f"SELECT '{fields}'")
+db.execute(f"SELECT 1 -- unused {fields}")
+def lookup(db, fields):
+    db.execute(f"SELECT {fields} FROM t")
+"""
+    assert found("a.py", source) == ["/* key */", "/* end */", "-- unused {fields}"]
+
+
+def test_sql_fragments_can_open_and_close_quotes_across_interpolations():
+    source = """
+opening = "'"
+closing = "' /* real */"
+db.execute(f"SELECT {opening}-- literal{closing} FROM t")
+"""
+    assert found("a.py", source) == ["/* real */"]
+
+
+def test_repeated_fragment_reports_each_distinct_comment_location_once():
+    source = """
+fields = (
+    "id /* key */, "
+    "name /* key */"
+)
+db.execute(f"INSERT INTO t ({fields}) SELECT {fields} FROM u")
+"""
+    assert no_comments.python_comments(source) == [
+        (3, source.index("/* key */"), source.index("/* key */") + len("/* key */")),
+        (4, source.rindex("/* key */"), source.rindex("/* key */") + len("/* key */")),
+    ]
+
+
+def test_line_comment_spanning_adjacent_literals_points_to_the_starting_literal():
+    source = """
+fields = (
+    "id, "
+    "name -- hidden, "
+    "status"
+)
+db.execute(f"SELECT {fields} FROM t")
+"""
+    start = source.index("-- hidden")
+    assert no_comments.python_comments(source) == [(4, start, start + len("-- hidden, "))]
+
+
 def test_sql_templates_preserve_quote_context_and_report_comments_once():
     source = """
 schema = f"CREATE TABLE {table} (id INTEGER) -- note"
