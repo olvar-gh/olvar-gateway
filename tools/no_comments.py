@@ -110,6 +110,10 @@ def _statements(tree: ast.Module, constants: dict[str, ast.expr]):
             yield call, arg
 
 
+def _sqlite_name_char(c: str) -> bool:
+    return c.isalnum() or c in "_$" or not c.isascii()
+
+
 def _sqlite_chunk(text: str, state: str) -> tuple[str, list[tuple[int, int]]]:
     spans = []
     i = 0
@@ -123,7 +127,23 @@ def _sqlite_chunk(text: str, state: str) -> tuple[str, list[tuple[int, int]]]:
             state = ""
     while i < len(text):
         c = text[i]
-        if state == "--":
+        if state in ("prefix", "parameter", "parameter colon", "identifier"):
+            if _sqlite_name_char(c):
+                if state != "identifier":
+                    state = "parameter"
+            elif state == "parameter" and c == ":":
+                state = "parameter colon"
+            elif state == "parameter colon" and c == ":":
+                state = "parameter"
+            elif state == "parameter" and c == "(":
+                state = "suffix"
+            else:
+                state = ""
+                continue
+        elif state == "suffix":
+            if c in ") \t\r\n\v\f":
+                state = ""
+        elif state == "--":
             if c == "\n":
                 if start is not None:
                     spans.append((start, i))
@@ -140,6 +160,10 @@ def _sqlite_chunk(text: str, state: str) -> tuple[str, list[tuple[int, int]]]:
         elif state:
             if c == state:
                 state = ""
+        elif c in "$:@#":
+            state = "prefix"
+        elif _sqlite_name_char(c):
+            state = "identifier"
         elif c == "[":
             state = "]"
         elif c in "\"'`":

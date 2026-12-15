@@ -378,6 +378,46 @@ db.execute("SELECT 1 AS `it``s -- quoted` -- after")
     assert found("a.sql", "SELECT ARRAY[1 /* element */]") == ["/* element */"]
 
 
+def test_sqlite_parameter_apostrophe_does_not_hide_a_comment(tmp_path, monkeypatch, capsys):
+    source = """import sqlite3
+
+db = sqlite3.connect(":memory:")
+row = db.execute("SELECT $plant(owner's) -- hidden", {"plant(owner's)": 1}).fetchone()
+"""
+    path = tmp_path / "sqlite_parameter.py"
+    path.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(no_comments, "tracked_files", lambda: [path])
+    assert no_comments.main([]) == 1
+    assert capsys.readouterr().out == f"{path}:4: comment not allowed: -- hidden\n"
+
+
+@pytest.mark.parametrize("prefix", ["$", ":", "@", "#"])
+@pytest.mark.parametrize("suffix", ["owner's", "name--today", "a/*b*/", "[label", "`label"])
+def test_sqlite_parameter_suffixes_across_fragment_boundaries(prefix, suffix):
+    parameter = f"{prefix}plant::leaf({suffix})"
+    for split in range(len(parameter) + 1):
+        source = f"""LEFT = {parameter[:split]!r}
+RIGHT = {parameter[split:]!r}
+db.execute(f"SELECT {{LEFT}}{{RIGHT}} /* outside */", data)
+"""
+        assert found("a.py", source) == ["/* outside */"]
+
+
+def test_sqlite_parameters_do_not_consume_adjacent_sql_or_dollars_in_identifiers():
+    source = """
+db.execute("SELECT $plant/* outside */", data)
+db.execute("SELECT :plant-- outside", data)
+db.execute("SELECT my$function(1/* argument */)")
+db.execute("SELECT '$plant(' -- after string")
+"""
+    assert found("a.py", source) == [
+        "/* outside */",
+        "-- outside",
+        "/* argument */",
+        "-- after string",
+    ]
+
+
 def assert_unknown(source, lines, tmp_path, monkeypatch, capsys):
     path = tmp_path / "probe.py"
     path.write_text(source, encoding="utf-8")
