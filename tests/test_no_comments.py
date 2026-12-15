@@ -16,7 +16,7 @@ BLOCK = "/*"
 
 
 def found(name: str, text: str) -> list[str]:
-    return [text[s:e] for _, s, e in no_comments.comments_in(Path(name), text)]
+    return [message for _, message in no_comments.comments_in(Path(name), text)]
 
 
 def test_sql_strings_identifiers_and_dollar_quotes_are_code():
@@ -65,7 +65,7 @@ def test_hash_comments_respect_escaped_quotes_and_toml_spacing():
 
 def test_strip_removes_full_lines_and_trailing_comments():
     text = "x = 1  # trailing\n# full\ny = 2\n"
-    spans = no_comments.comments_in(Path("a.py"), text)
+    spans = no_comments._python_spans(text)
     assert no_comments.strip(text, spans) == "x = 1\ny = 2\n"
 
 
@@ -132,7 +132,12 @@ db.executescript(f"CREATE TABLE readings ({columns})")
 db.execute(schema)
 db.execute(query)
 """
-    assert found("a.py", source) == ["-- receipt time", "/* note */", "-- query"]
+    assert found("a.py", source) == [
+        "-- receipt time",
+        "-- ok'",
+        "/* note */)",
+        "-- data', '/* data */' FROM sample -- query",
+    ]
 
 
 def test_sql_like_labels_and_bound_values_are_never_statements(tmp_path, monkeypatch):
@@ -166,8 +171,8 @@ def test_original_outbox_column_comments_are_reported_once_at_their_definitions(
         ("wall_us        INTEGER,", "-- best-effort wall time at receipt (unsynced fallback)"),
     ]:
         source = source.replace(column, f"{column}            {comment}", 1)
-        start = source.index(comment)
-        expected.append((source.count("\n", 0, start) + 1, start, start + len(comment)))
+        line = source.count("\n", 0, source.index("_COLUMNS: Final")) + 1
+        expected.append((line, comment))
     assert no_comments.comments_in(path, source) == expected
 
 
@@ -197,7 +202,8 @@ db.executescript("BEGIN; COMMIT; -- script")
         "-- start",
         "-- cancel",
         "-- finish",
-        "/* note */",
+        "/* note */ 1",
+        "-- literal', ?",
         "/* batch */",
         "-- script",
     ]
@@ -213,11 +219,11 @@ def test_outbox_sql_comments_after_interpolation_are_reported_at_their_source():
         "WHERE recorded_at_us IS NULL;", "WHERE recorded_at_us IS NULL; -- unsynced rows"
     )
     source = source.replace("{_FIELDS}, ?, ?", "{_FIELDS}, /* values */ ?, ?")
-    expected = []
-    for comment in ("/* key */", "-- unsynced rows", "/* values */"):
-        start = source.index(comment)
-        expected.append((source.count("\n", 0, start) + 1, start, start + len(comment)))
-    assert no_comments.comments_in(path, source) == expected
+    assert found("a.py", source) == [
+        "/* key */ device_id, boot_id, seq);",
+        "-- unsynced rows",
+        "/* values */ ?, ? FROM outbox WHERE id = ?",
+    ]
 
 
 def test_dead_letter_fields_report_one_comment_at_the_definition():
@@ -225,13 +231,14 @@ def test_dead_letter_fields_report_one_comment_at_the_definition():
     source = path.read_text(encoding="utf-8").replace(
         '"device_id, boot_id, seq,', '"device_id, /* key */ boot_id, seq,', 1
     )
-    start = source.index("/* key */")
-    assert no_comments.comments_in(path, source) == [
-        (source.count("\n", 0, start) + 1, start, start + len("/* key */"))
-    ]
+    reports = no_comments.comments_in(path, source)
+    assert len(reports) == 1
+    line, message = reports[0]
+    assert line == source.count("\n", 0, source.index("/* key */")) + 1
+    assert message.startswith("/* key */ boot_id, seq,")
 
 
-def test_nested_module_constants_respect_quote_context_and_preserve_origins():
+def test_nested_module_constants_report_quoted_markers_at_their_origins():
     source = """
 fields: Final = "id, /* key */ name"
 label = "plant -- name"
@@ -241,16 +248,19 @@ query = f'SELECT {inner}, "{identifier}" FROM t /* end */'
 db.execute(query)
 db.execute(f"SELECT '{fields}'")
 """
-    assert found("a.py", source) == ["/* key */", "/* end */"]
+    assert no_comments.python_comments(source) == [
+        (2, "/* key */ name'"),
+        (3, """-- name', id, /* key */ name, "id /* data */" FROM t /* end */"""),
+    ]
 
 
-def test_sql_fragments_can_open_and_close_quotes_across_interpolations():
+def test_quotes_across_interpolations_do_not_suppress_markers():
     source = """
 opening = "'"
 closing = "' /* real */"
 db.execute(f"SELECT {opening}-- literal{closing} FROM t")
 """
-    assert found("a.py", source) == ["/* real */"]
+    assert found("a.py", source) == ["-- literal' /* real */ FROM t"]
 
 
 def test_repeated_fragment_reports_each_distinct_comment_location_once():
@@ -262,8 +272,8 @@ fields = (
 db.execute(f"INSERT INTO t ({fields}) SELECT {fields} FROM u")
 """
     assert no_comments.python_comments(source) == [
-        (3, source.index("/* key */"), source.index("/* key */") + len("/* key */")),
-        (4, source.rindex("/* key */"), source.rindex("/* key */") + len("/* key */")),
+        (3, "/* key */, name /* key */) SELECT id /* key */, name /* key */ FROM u"),
+        (4, "/* key */) SELECT id /* key */, name /* key */ FROM u"),
     ]
 
 
@@ -276,11 +286,10 @@ fields = (
 )
 db.execute(f"SELECT {fields} FROM t")
 """
-    start = source.index("-- hidden")
-    assert no_comments.python_comments(source) == [(4, start, start + len("-- hidden, "))]
+    assert no_comments.python_comments(source) == [(4, "-- hidden, status FROM t")]
 
 
-def test_sql_templates_preserve_quote_context_and_report_comments_once():
+def test_sql_templates_report_markers_in_order_and_skip_the_rest_of_a_line():
     source = """
 table = "example"
 value = "water"
@@ -290,14 +299,20 @@ label = f"temperature {value} -- humidity #1"
 db.executescript(schema)
 db.execute(query)
 """
-    assert found("a.py", source) == ["-- note", "/* first */", "/* last */"]
+    assert found("a.py", source) == [
+        "-- note",
+        "/* first */ 'water -- data', 'water /* data */' FROM t /* last */",
+        "-- data', 'water /* data */' FROM t /* last */",
+    ]
 
 
 def test_sql_template_reports_the_comment_after_an_identical_quoted_value():
     source = """value = "x"; query = f"SELECT '{value} /* same */' FROM t /* same */"
 db.execute(query)"""
-    start = source.rindex("/* same */")
-    assert no_comments.python_comments(source) == [(1, start, start + len("/* same */"))]
+    assert no_comments.python_comments(source) == [
+        (1, "/* same */' FROM t /* same */"),
+        (1, "/* same */"),
+    ]
 
 
 def test_statements_accept_adjacent_literals_and_module_constants():
@@ -324,7 +339,7 @@ row = db.execute(
 ).fetchone()
 assert row == (1,)
 """
-    assert [line for line, _, _ in no_comments.python_comments(source)] == [5, 6]
+    assert no_comments.python_comments(source) == [(5, "-- first"), (6, "-- second")]
 
 
 def test_escaped_and_split_markers_keep_their_definition_lines():
@@ -337,7 +352,11 @@ QUERY = (
 )
 db.executescript(QUERY)
 """
-    assert [line for line, _, _ in no_comments.python_comments(source)] == [1, 5, 6]
+    assert no_comments.python_comments(source) == [
+        (1, "-- first"),
+        (5, "-- second"),
+        (6, "/* third */"),
+    ]
 
 
 def test_statement_inside_an_outer_f_string_has_its_own_source_location():
@@ -345,15 +364,15 @@ def test_statement_inside_an_outer_f_string_has_its_own_source_location():
     assert found("a.py", source) == ["/* note */"]
 
 
-def test_comments_are_lexed_in_the_quote_context_of_each_use():
+def test_same_constant_in_quoted_and_unquoted_statements_is_reported_once():
     source = """
 fragment = "label -- comment"
 quoted = f"SELECT '{fragment}'"
 db.execute(quoted)
 """
-    assert found("a.py", source) == []
+    assert found("a.py", source) == ["-- comment'"]
     source += 'db.execute(f"SELECT {fragment}")\ndb.execute(quoted)'
-    assert found("a.py", source) == ["-- comment"]
+    assert found("a.py", source) == ["-- comment'"]
 
 
 def test_select_statements_require_an_execution_site():
@@ -364,46 +383,83 @@ names = "SELECT name /* column */ FROM plants"
 """
     assert found("a.py", source) == []
     source += "db.execute(query)\ndb.execute(probe)\ndb.execute(names)\n"
-    assert found("a.py", source) == ["-- lookup", "/* probe */", "/* column */"]
+    assert found("a.py", source) == ["-- lookup", "/* probe */ 1", "/* column */ FROM plants"]
 
 
-def test_embedded_sqlite_identifier_quoting_is_separate_from_postgres():
-    source = """
-db.execute("SELECT 1 AS [plant's id] -- hidden")
-db.execute("SELECT 1 AS `state -- today`")
-db.execute("SELECT 1 AS [a /* label */] /* outside */")
-db.execute("SELECT 1 AS `it``s -- quoted` -- after")
-"""
-    assert found("a.py", source) == ["-- hidden", "/* outside */", "-- after"]
-    assert found("a.sql", "SELECT ARRAY[1 /* element */]") == ["/* element */"]
-
-
-def test_sqlite_parameter_apostrophe_does_not_hide_a_comment(tmp_path, monkeypatch, capsys):
-    source = """import sqlite3
-
-db = sqlite3.connect(":memory:")
-row = db.execute("SELECT $plant(owner's) -- hidden", {"plant(owner's)": 1}).fetchone()
-"""
-    path = tmp_path / "sqlite_parameter.py"
+@pytest.mark.parametrize(
+    ("source", "line", "message"),
+    [
+        (
+            """db.execute("SELECT \ufeff$plant(owner's) -- hidden", {"plant(owner's)": 1})""",
+            1,
+            "-- hidden",
+        ),
+        (
+            """PART = "\ufeff$plant(owner's)"
+db.execute(f"SELECT {PART} -- hidden", {"plant(owner's)": 1})""",
+            2,
+            "-- hidden",
+        ),
+        (
+            r"""PART = "\ufeff$plant(owner's) -- hidden"
+db.execute(f"SELECT {PART}", {"plant(owner's)": 1})""",
+            1,
+            "-- hidden",
+        ),
+        (r'db.execute("SELECT 1 \x2d\x2d note")', 1, "-- note"),
+        (r'db.execute("SELECT 1 /\x2a note */")', 1, "/* note */"),
+        (r'db.execute("SELECT 1 -- \ud800")', 1, r"-- \ud800"),
+        ('db.execute("SELECT 1 -" "- note")', 1, "-- note"),
+        ('DASH = "SELECT 1 -"\ndb.execute(f"{DASH}- note")', 1, "-- note"),
+        ('END = "* note */"\ndb.execute(f"SELECT 1 /{END}")', 2, "/* note */"),
+        ("""db.execute("SELECT '-- ok'")""", 1, "-- ok'"),
+        ("""db.execute('SELECT "a--b" FROM t')""", 1, '--b" FROM t'),
+        ("""db.execute("SELECT '/* x */'")""", 1, "/* x */'"),
+        ('db.execute("SELECT 1 AS [a /* label */]")', 1, "/* label */]"),
+        ('db.execute("SELECT 1 AS `state -- today`")', 1, "-- today`"),
+        ('db.execute("SELECT $plant(name--today)", data)', 1, "--today)"),
+    ],
+)
+def test_expanded_markers_are_reported_verbatim_without_rewriting(
+    source, line, message, tmp_path, monkeypatch, capsys
+):
+    path = tmp_path / "probe.py"
     path.write_text(source, encoding="utf-8")
     monkeypatch.setattr(no_comments, "tracked_files", lambda: [path])
-    assert no_comments.main([]) == 1
-    assert capsys.readouterr().out == f"{path}:4: comment not allowed: -- hidden\n"
+    for flags in ([], ["--fix"]):
+        assert no_comments.main(flags) == 1
+        assert capsys.readouterr().out == f"{path}:{line}: comment not allowed: {message}\n"
+        assert path.read_text(encoding="utf-8") == source
+
+
+def test_quoted_markers_bound_as_data_and_separated_operators_are_silent():
+    source = """
+db.execute("SELECT ?", ("SELECT '-- ok'",))
+db.execute("SELECT ?", ('SELECT "a--b" FROM t',))
+db.executemany("INSERT INTO t VALUES (?)", [("SELECT '/* x */'",)])
+db.execute("SELECT '-', '/', a*b, a/b, 1 - -1 FROM t")
+"""
+    assert found("a.py", source) == []
 
 
 @pytest.mark.parametrize("prefix", ["$", ":", "@", "#"])
 @pytest.mark.parametrize("suffix", ["owner's", "name--today", "a/*b*/", "[label", "`label"])
-def test_sqlite_parameter_suffixes_across_fragment_boundaries(prefix, suffix):
+def test_parameter_text_follows_the_marker_rule_at_every_split(prefix, suffix):
     parameter = f"{prefix}plant::leaf({suffix})"
+    expected = ["/* outside */"]
+    if suffix == "name--today":
+        expected = ["--today) /* outside */"]
+    elif suffix == "a/*b*/":
+        expected = ["/*b*/) /* outside */", "/* outside */"]
     for split in range(len(parameter) + 1):
         source = f"""LEFT = {parameter[:split]!r}
 RIGHT = {parameter[split:]!r}
 db.execute(f"SELECT {{LEFT}}{{RIGHT}} /* outside */", data)
 """
-        assert found("a.py", source) == ["/* outside */"]
+        assert found("a.py", source) == expected
 
 
-def test_sqlite_parameters_do_not_consume_adjacent_sql_or_dollars_in_identifiers():
+def test_markers_next_to_parameters_and_identifiers_are_reported():
     source = """
 db.execute("SELECT $plant/* outside */", data)
 db.execute("SELECT :plant-- outside", data)
@@ -413,9 +469,18 @@ db.execute("SELECT '$plant(' -- after string")
     assert found("a.py", source) == [
         "/* outside */",
         "-- outside",
-        "/* argument */",
+        "/* argument */)",
         "-- after string",
     ]
+
+
+def test_marker_scan_skips_to_newline_or_block_end_across_fragments():
+    source = r"""HEAD = "SELECT 1 -- first /* ignored */  "
+BLOCK = "/* second -- ignored\n*"
+END = "/ -- third  "
+db.executescript(f"{HEAD}\n{BLOCK}{END}")
+"""
+    assert found("a.py", source) == ["-- first /* ignored */", "/* second -- ignored", "-- third"]
 
 
 def assert_unknown(source, lines, tmp_path, monkeypatch, capsys):
@@ -566,7 +631,9 @@ def test_repeated_and_deep_constants_do_not_expand_exponentially():
     source += "".join(f'Q{i + 1} = f"{{Q{i}}}{{Q{i}}}"\n' for i in range(1200))
     source += 'db.execute(f"SELECT {Q1200}")'
     start = perf_counter()
-    assert found("a.py", source) == ["/* note */"]
+    reports = found("a.py", source)
+    assert len(reports) == 1
+    assert reports[0].startswith("/* note */1 /* note */")
     assert perf_counter() - start < 0.8
 
 

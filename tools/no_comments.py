@@ -6,7 +6,7 @@ import re
 import subprocess
 import sys
 import tokenize
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import suppress
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
@@ -18,6 +18,8 @@ HASH_LANGUAGES = {".toml", ".yml", ".yaml"}
 FIXABLE = {".py"} | HASH_LANGUAGES
 EXECUTE = {"execute", "executemany", "executescript"}
 UNKNOWN_SQL = "SQL statement is not statically known"
+MARKER = re.compile(r"--|/\*")
+PREVIEW = 80
 
 
 def _bindings(tree: ast.Module) -> Counter[str]:
@@ -110,248 +112,151 @@ def _statements(tree: ast.Module, constants: dict[str, ast.expr]):
             yield call, arg
 
 
-def _sqlite_name_char(c: str) -> bool:
-    return c.isalnum() or c in "_$" or not c.isascii()
-
-
-def _sqlite_chunk(text: str, state: str) -> tuple[str, list[tuple[int, int]]]:
-    spans = []
-    i = 0
-    start = None
-    if state in ("-", "/"):
-        pair = state + text[0]
-        if pair in ("--", "/*"):
-            state = pair
-            i = 1
-        else:
-            state = ""
+def _scan_markers(
+    literal: ast.Constant,
+    following: str,
+    state: tuple[str, bool],
+    reports: dict[tuple[ast.Constant, int], str],
+) -> tuple[str, bool]:
+    text = literal.value
+    mode, skip = state
+    window = text + following[:1]
+    i = int(skip)
     while i < len(text):
-        c = text[i]
-        if state in ("prefix", "parameter", "parameter colon", "identifier"):
-            if _sqlite_name_char(c):
-                if state != "identifier":
-                    state = "parameter"
-            elif state == "parameter" and c == ":":
-                state = "parameter colon"
-            elif state == "parameter colon" and c == ":":
-                state = "parameter"
-            elif state == "parameter" and c == "(":
-                state = "suffix"
-            else:
-                state = ""
-                continue
-        elif state == "suffix":
-            if c in ") \t\r\n\v\f":
-                state = ""
-        elif state == "--":
-            if c == "\n":
-                if start is not None:
-                    spans.append((start, i))
-                start = None
-                state = ""
-        elif state in ("/*", "*"):
-            if state == "*" and c == "/":
-                if start is not None:
-                    spans.append((start, i + 1))
-                start = None
-                state = ""
-            else:
-                state = "*" if c == "*" else "/*"
-        elif state:
-            if c == state:
-                state = ""
-        elif c in "$:@#":
-            state = "prefix"
-        elif _sqlite_name_char(c):
-            state = "identifier"
-        elif c == "[":
-            state = "]"
-        elif c in "\"'`":
-            state = c
-        elif text.startswith(("--", "/*"), i):
-            start = i
-            state = text[i : i + 2]
-            i += 1
-        elif i + 1 == len(text) and c in "-/":
-            state = c
-        i += 1
-    if start is not None:
-        spans.append((start, len(text)))
-    return state, spans
+        if mode == "--":
+            end = text.find("\n", i)
+            if end < 0:
+                return mode, False
+            i = end + 1
+            mode = ""
+        elif mode == "/*":
+            end = window.find("*/", i)
+            if end < 0:
+                return mode, False
+            i = end + 2
+            mode = ""
+        else:
+            match = MARKER.search(window, i)
+            if not match:
+                break
+            mode = match.group()
+            start = match.start()
+            line = (text[start : start + PREVIEW] + following)[:PREVIEW].partition("\n")[0]
+            reports.setdefault((literal, start), line.rstrip())
+            i = match.end()
+    return mode, i > len(text)
 
 
-def _sql_spans(roots: set[ast.expr], constants: dict[str, ast.expr]):
+def _sql_markers(
+    roots: dict[ast.expr, None], constants: dict[str, ast.expr]
+) -> dict[tuple[ast.Constant, int], str]:
     children = {}
-    first = {}
+    prefixes = {}
     for node in dict.fromkeys([*constants.values(), *roots]):
         parts = []
         for part in _parts(node):
             if isinstance(part, str):
                 part = constants[part]
             if isinstance(part, ast.Constant):
-                first[part] = part.value[:1]
-            if first[part]:
+                prefixes[part] = part.value[:PREVIEW]
+            if prefixes[part]:
                 parts.append(part)
         children[node] = parts
-        first[node] = first[parts[0]] if parts else ""
+        prefixes[node] = "".join(prefixes[part] for part in parts)[:PREVIEW]
 
-    cache = {}
+    reports = {}
+    transitions = {}
     for root in roots:
-        state = ""
-        previous = None
-        stack = [root]
+        state = ("", False)
+        stack = [(root, "")]
         while stack:
-            item = stack.pop()
+            item, following = stack.pop()
             if isinstance(item, tuple):
-                cache[item] = state, previous
+                transitions[item] = state
                 continue
-            if not first[item]:
+            if not prefixes[item]:
                 continue
-            if state in ("-", "/") and state + first[item] in ("--", "/*"):
-                end = len(previous.value)
-                yield previous, end - 1, end
-            key = (item, state)
-            if key in cache:
-                state, previous = cache[key]
+            boundary = following[:1] if following.startswith(("-", "*", "/")) else ""
+            key = (item, state, boundary)
+            if key in transitions:
+                state = transitions[key]
             elif isinstance(item, ast.Constant):
-                state, spans = _sqlite_chunk(item.value, state)
-                for start, end in spans:
-                    yield item, start, end
-                previous = item
-                cache[key] = state, previous
+                state = _scan_markers(item, following, state, reports)
+                transitions[key] = state
             else:
-                stack.append(key)
-                stack.extend(reversed(children[item]))
+                stack.append((key, ""))
+                for part in reversed(children[item]):
+                    stack.append((part, following))
+                    following = (prefixes[part] + following)[:PREVIEW]
+    return reports
 
 
-_LITERAL_START = re.compile(r"""(?i)([frub]*)('{3}|"{3}|'|")""")
-_ESCAPE = re.compile(r"""\\(?:[0-7]{1,3}|x..|u....|U........|N\{[^}]+\}|[abfnrtv'"\\]|\n)""")
-
-
-def _literal_positions(tokens, indices, text, start, stop):
-    if start not in indices:
-        fragment = "(" + text[start:stop] + ")"
-        offsets = [start - 1]
-        for line in fragment.split("\n"):
-            offsets.append(offsets[-1] + len(line) + 1)
-        tokens = [
-            (token, offsets[token.start[0] - 1] + token.start[1])
-            for token in tokenize.generate_tokens(io.StringIO(fragment).readline)
-        ]
-        index = 0
-    else:
-        index = indices[start]
-    raw = False
-    while index < len(tokens):
-        token, start = tokens[index]
-        index += 1
-        if start >= stop:
-            break
-        kind = tokenize.tok_name[token.type]
-        formatted = False
-        content = token.string
-        if kind == "FSTRING_START":
-            raw = "r" in content.lower()
-            continue
-        if kind == "STRING":
-            prefix, quote = _LITERAL_START.match(content).groups()
-            raw = "r" in prefix.lower()
-            formatted = "f" in prefix.lower()
-            skip = len(prefix) + len(quote)
-            start += skip
-            content = content[skip : -len(quote)]
-        elif kind != "FSTRING_MIDDLE":
-            continue
-        limit = start + len(content)
-        i = 0
-        while i < len(content):
-            begin = i
-            if not raw and content[i] == "\\" and (escape := _ESCAPE.match(content, i)):
-                i = escape.end()
-                if content[begin + 1] == "\n":
-                    continue
-            elif formatted and content.startswith(("{{", "}}"), i):
-                i += 2
-            elif formatted and content[i] == "{":
-                i = content.index("}", i) + 1
-                continue
-            else:
-                i += 1
-            yield start + begin, start + i, limit
-
-
-def python_comments(text: str, *, include_sql: bool = True) -> list[tuple[int, int, int]]:
-    lines = text.split("\n")
-    offsets = [0]
-    for line in lines:
-        offsets.append(offsets[-1] + len(line) + 1)
-    tokens = []
-    indices = {}
-    found = {}
+def _adjacent_lines(text: str, markers: dict[tuple[ast.Constant, int], str]):
+    multiline = {
+        (node.lineno, node.end_lineno): node
+        for node, _ in markers
+        if node.lineno != node.end_lineno
+    }
+    if not multiline:
+        return {}
+    lines = {}
+    group = []
     for token in tokenize.generate_tokens(io.StringIO(text).readline):
-        row, col = token.start
-        start = offsets[row - 1] + col
-        indices[start] = len(tokens)
-        tokens.append((token, start))
+        if token.type in (tokenize.NL, tokenize.COMMENT):
+            continue
+        if token.type == tokenize.STRING and not token.string.lower().startswith(("f", "rf")):
+            group.append(token)
+            continue
+        if len(group) > 1:
+            node = multiline.get((group[0].start[0], group[-1].end[0]))
+            if node is not None:
+                position = 0
+                for part in group:
+                    end = position + len(ast.literal_eval(part.string))
+                    for index in range(position, end):
+                        if (node, index) in markers:
+                            lines[node, index] = part.start[0]
+                    position = end
+        group.clear()
+    return lines
+
+
+def _python_spans(text: str) -> list[tuple[int, int, int]]:
+    offsets = [0]
+    for line in text.split("\n"):
+        offsets.append(offsets[-1] + len(line) + 1)
+    spans = []
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
         if token.type != tokenize.COMMENT:
             continue
+        row, col = token.start
         if row == 1 and token.string.startswith("#!"):
             continue
         if not ALLOWED_PYTHON.fullmatch(token.string):
-            found[start] = start + len(token.string)
-    if not include_sql:
-        return [(t.start[0], pos, found[pos]) for t, pos in tokens if pos in found]
+            start = offsets[row - 1] + col
+            spans.append((row, start, start + len(token.string)))
+    return spans
 
-    columns = {}
 
-    def offset(row, byte):
-        line = lines[row - 1]
-        if not line.isascii():
-            if row not in columns:
-                mapping = {0: 0}
-                cursor = 0
-                for i, char in enumerate(line):
-                    cursor += len(char.encode())
-                    mapping[cursor] = i + 1
-                columns[row] = mapping
-            byte = columns[row][byte]
-        return offsets[row - 1] + byte
-
+def python_comments(text: str) -> list[tuple[int, str | None]]:
+    by_line = defaultdict(list)
+    for row, start, end in _python_spans(text):
+        by_line[row].append(text[start:end])
     tree = ast.parse(text)
     constants = _constants(tree)
-    roots = set()
-    unknown = Counter()
+    roots = {}
     for call, statement in _statements(tree, constants):
         if statement is None:
-            unknown[offset(call.lineno, call.col_offset)] += 1
+            by_line[call.lineno].append(None)
         else:
-            roots.add(statement)
-
-    spans = {}
-    for literal, start, end in _sql_spans(roots, constants):
-        spans.setdefault(literal, set()).add((start, end))
-    for node in roots.union(constants.values()):
-        parts = [part for part in _parts(node) if isinstance(part, ast.Constant)]
-        if not any(part in spans for part in parts):
-            continue
-        start = offset(node.lineno, node.col_offset)
-        stop = offset(node.end_lineno, node.end_col_offset)
-        positions = list(_literal_positions(tokens, indices, text, start, stop))
-        base = 0
-        for part in parts:
-            for left, right in spans.get(part, ()):
-                begin, _, limit = positions[base + left]
-                end = positions[base + right - 1][1]
-                found[begin] = min(end, limit)
-            base += len(part.value)
-    result = []
-    for row in range(1, len(lines) + 1):
-        for pos in range(offsets[row - 1], offsets[row]):
-            if pos in found:
-                result.append((row, pos, found[pos]))
-            if pos in unknown:
-                result.extend([(row, pos, pos)] * unknown[pos])
-    return result
+            roots[statement] = None
+    markers = _sql_markers(roots, constants)
+    lines = _adjacent_lines(text, markers)
+    for place, message in markers.items():
+        by_line[lines.get(place, place[0].lineno)].append(message)
+    return [
+        (row, message) for row in range(1, text.count("\n") + 2) for message in by_line.get(row, ())
+    ]
 
 
 def _dollar_tag(text: str, i: int) -> str | None:
@@ -474,14 +379,16 @@ def hash_comments(text: str, *, toml: bool) -> list[tuple[int, int, int]]:
     return found
 
 
-def comments_in(path: Path, text: str) -> list[tuple[int, int, int]]:
+def comments_in(path: Path, text: str) -> list[tuple[int, str | None]]:
     if path.suffix == ".py":
         return python_comments(text)
     if path.suffix == ".sql":
-        return sql_comments(text)
-    if path.suffix in HASH_LANGUAGES:
-        return hash_comments(text, toml=path.suffix == ".toml")
-    return []
+        spans = sql_comments(text)
+    elif path.suffix in HASH_LANGUAGES:
+        spans = hash_comments(text, toml=path.suffix == ".toml")
+    else:
+        return []
+    return [(row, text[start:end]) for row, start, end in spans]
 
 
 def strip(text: str, spans: list[tuple[int, int, int]]) -> str:
@@ -514,19 +421,20 @@ def main(argv: list[str]) -> int:
         text = path.read_text(encoding="utf-8")
         if fix and path.suffix in FIXABLE:
             if path.suffix == ".py":
-                spans = python_comments(text, include_sql=False)
+                spans = _python_spans(text)
             else:
-                spans = comments_in(path, text)
+                spans = hash_comments(text, toml=path.suffix == ".toml")
             if spans:
                 text = strip(text, spans)
                 path.write_text(text, encoding="utf-8")
-        spans = comments_in(path, text)
-        failures += len(spans)
-        for line, start, end in spans:
-            if start == end:
+        reports = comments_in(path, text)
+        failures += len(reports)
+        for line, message in reports:
+            if message is None:
                 print(f"{path}:{line}: {UNKNOWN_SQL}")
             else:
-                print(f"{path}:{line}: comment not allowed: {text[start : min(end, start + 80)]}")
+                preview = message[:PREVIEW].encode("utf-8", errors="backslashreplace").decode()
+                print(f"{path}:{line}: comment not allowed: {preview}")
     return 1 if failures else 0
 
 
