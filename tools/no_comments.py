@@ -1,132 +1,168 @@
+from __future__ import annotations
+
 import ast
 import io
 import re
 import subprocess
 import sys
 import tokenize
+from collections import ChainMap
 from pathlib import Path
+from typing import NamedTuple
 
 ALLOWED_PYTHON = re.compile(
     r"# (?:noqa:\s*[A-Z]+\d+(?:,\s*[A-Z]+\d+)*|type: ignore\[[\w-]+(?:,\s*[\w-]+)*\])\s*"
 )
 HASH_LANGUAGES = {".toml", ".yml", ".yaml"}
 FIXABLE = {".py"} | HASH_LANGUAGES
-SQL_START = re.compile(
-    r"(?:CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX|VIEW|TRIGGER|FUNCTION)|"
-    r"ALTER\s+TABLE|DROP\s+TABLE|INSERT(?:\s+OR\s+\w+)?\s+INTO|DELETE\s+FROM|"
-    r"UPDATE\s+\w+\s+SET|WITH\s+\w+\s+AS|PRAGMA|"
-    r"""SELECT(?=\s*(?:(?:DISTINCT|ALL)\s+)?(?:[0-9*'("$?]|\w+\s*\(|"""
-    r"\w+(?:\.\w+)*\s*(?:,|\bAS\b|\bFROM\b)))|"
-    r'(?:"[^"]+"|\w+)\s+(?:INTEGER|REAL|TEXT|BLOB|NUMERIC)'
-    r"(?=\s*(?:,|NOT\s+NULL|PRIMARY\s+KEY|DEFAULT))"
-    r")\b",
-    re.IGNORECASE,
-)
+Bindings = ChainMap[str, "ast.expr | ast.ClassDef | None"]
 
 
-def _sql_literal_comments(sql: str, *, executed: bool) -> list[tuple[int, int, int]]:
-    if "--" not in sql and "/*" not in sql:
-        return []
-    spans = sql_comments(sql)
-    if executed or not spans:
-        return spans
-    parts = []
-    cursor = 0
-    for _, start, end in spans:
-        parts.append(sql[cursor:start])
-        cursor = end
-    parts.append(sql[cursor:])
-    return spans if SQL_START.match(" ".join(parts).lstrip()) else []
+def _references(tree: ast.Module) -> dict[ast.expr, ast.expr]:
+    references: dict[ast.expr, ast.expr | ast.ClassDef | None] = {}
+    members: dict[ast.ClassDef, dict[str, ast.expr | ast.ClassDef | None]] = {}
+
+    def scope(root: ast.AST, bindings: Bindings) -> None:
+        functions = []
+
+        def visit(node: ast.AST, names: Bindings, owner: ast.ClassDef | None = None) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                functions.append((node, owner))
+                if not isinstance(node, ast.Lambda):
+                    names[node.name] = None
+                return
+            if isinstance(node, ast.ClassDef):
+                body = names.new_child()
+                for child in node.body:
+                    visit(child, body, node)
+                members[node] = body.maps[0]
+                names[node.name] = node
+                return
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                names = names.new_child()
+                for generator in node.generators:
+                    visit(generator, names, owner)
+                for child in ast.iter_child_nodes(node):
+                    if not isinstance(child, ast.comprehension):
+                        visit(child, names, owner)
+                return
+            if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                for target in ast.walk(node.target):
+                    if isinstance(target, ast.Name) and isinstance(target.ctx, ast.Store):
+                        names[target.id] = None
+            for child in ast.iter_child_nodes(node):
+                visit(child, names, owner)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                references[node] = names.get(node.id)
+            elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+                cls = references.get(node.value)
+                if isinstance(cls, ast.ClassDef):
+                    references[node] = members[cls].get(node.attr)
+            elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+                left = names.get(node.target.id)
+                names[node.target.id] = (
+                    ast.BinOp(left=left, op=node.op, right=node.value)
+                    if isinstance(left, ast.expr)
+                    else None
+                )
+            elif (
+                isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
+                and node.value is not None
+            ):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        names[target.id] = references.get(node.value, node.value)
+
+        for child in ast.iter_child_nodes(root):
+            visit(child, bindings)
+        for function, owner in functions:
+            local = bindings.new_child()
+            args = function.args
+            for arg in ast.iter_child_nodes(args):
+                if isinstance(arg, ast.arg):
+                    local[arg.arg] = None
+            positional = args.posonlyargs + args.args
+            if owner and positional and positional[0].arg in {"self", "cls"}:
+                local[positional[0].arg] = owner
+            scope(function, local)
+
+    scope(tree, ChainMap())
+    return {key: value for key, value in references.items() if isinstance(value, ast.expr)}
 
 
-def _sql_bindings(
-    tree: ast.Module,
-) -> tuple[set[ast.expr], dict[ast.FormattedValue, ast.Constant]]:
-    fragments = {}
-    statements = set()
-    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+class _Statement(NamedTuple):
+    node: ast.expr
+    sql: str
+    original: str
+    substitutions: list[tuple[int, int, _Statement]]
 
-    def resolve(value: ast.expr, bindings: dict[str, ast.expr]) -> ast.expr:
-        return bindings.get(value.id, value) if isinstance(value, ast.Name) else value
+    def origin(self, start: int, end: int) -> tuple[ast.expr, str, int, int]:
+        for position, width, fragment in reversed(self.substitutions):
+            if position >= end:
+                continue
+            size = len(fragment.sql)
+            if position <= start < position + size:
+                return fragment.origin(start - position, min(end - position, size))
+            if start >= position + size:
+                start += width - size
+            end = max(position, end - size) + width
+        return self.node, self.original, start, end
 
-    def visit(node: ast.AST, bindings: dict[str, ast.expr]) -> None:
-        if isinstance(node, ast.arg):
-            bindings.pop(node.arg, None)
-        elif (
-            isinstance(node, ast.FormattedValue)
-            and node.conversion in {-1, ord("s")}
-            and node.format_spec is None
-        ):
-            value = resolve(node.value, bindings)
-            if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                fragments[node] = value
-        elif (
+
+def sql_statements(tree: ast.Module, text: str) -> dict[ast.Call, _Statement]:
+    references = _references(tree)
+
+    def resolve(node: ast.expr) -> _Statement | None:
+        node = references.get(node, node)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return _Statement(node, node.value, node.value, [])
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left = resolve(node.left)
+            right = resolve(node.right)
+            if left is None or right is None:
+                return None
+            return _Statement(
+                node, left.sql + right.sql, "", [(0, 0, left), (len(left.sql), 0, right)]
+            )
+        if not isinstance(node, ast.JoinedStr):
+            return None
+        sql = []
+        original = []
+        substitutions = []
+        position = 0
+        for part in node.values:
+            if isinstance(part, ast.Constant):
+                source = value = part.value
+            else:
+                source = ast.get_source_segment(text, part)
+                fragment = None
+                if part.conversion in {-1, ord("s")} and (
+                    part.format_spec is None or not part.format_spec.values
+                ):
+                    fragment = resolve(part.value)
+                if fragment is None:
+                    value = "?" * len(source)
+                else:
+                    substitutions.append((position, len(source), fragment))
+                    value = fragment.sql
+            sql.append(value)
+            original.append(source)
+            position += len(value)
+        return _Statement(node, "".join(sql), "".join(original), substitutions)
+
+    statements = {}
+    for node in ast.walk(tree):
+        if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and node.func.attr in {"execute", "executemany", "executescript"}
             and node.args
         ):
-            statements.add(resolve(node.args[0], bindings))
-        nested = []
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, scopes):
-                nested.append(child)
-            else:
-                visit(child, bindings)
-        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-            value = resolve(node.value, bindings)
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                if isinstance(target, ast.Name):
-                    bindings[target.id] = value
-        for scope in nested:
-            visit(scope, bindings.copy())
-
-    visit(tree, {})
-    return statements, fragments
-
-
-def _sql_template(
-    text: str, node: ast.JoinedStr, fragments: dict[ast.FormattedValue, ast.Constant]
-) -> tuple[str, str, list[tuple[int, int, ast.Constant]]]:
-    sql = []
-    original = []
-    substitutions = []
-    position = 0
-    for part in node.values:
-        if isinstance(part, ast.Constant):
-            source = value = part.value
-        else:
-            source = ast.get_source_segment(text, part)
-            if part in fragments:
-                literal = fragments[part]
-                substitutions.append((position, len(source), literal))
-                value = literal.value
-            else:
-                value = "0" * len(source)
-        sql.append(value)
-        original.append(source)
-        position += len(value)
-    return "".join(sql), "".join(original), substitutions
-
-
-def _comment_origin(
-    node: ast.expr,
-    original: str,
-    substitutions: list[tuple[int, int, ast.Constant]],
-    start: int,
-    end: int,
-) -> tuple[ast.expr, str, int, int]:
-    for position, width, literal in reversed(substitutions):
-        if position >= end:
-            continue
-        size = len(literal.value)
-        if position <= start < position + size:
-            return literal, literal.value, start - position, min(end - position, size)
-        if start >= position + size:
-            start += width - size
-        end = max(position, end - size) + width
-    return node, original, start, end
+            statement = resolve(node.args[0])
+            if statement is not None:
+                statements[node] = statement
+    return statements
 
 
 def _source_range(source: str, value: str, start: int, end: int) -> tuple[int, int]:
@@ -164,26 +200,9 @@ def python_comments(text: str, *, include_sql: bool = True) -> list[tuple[int, i
         found.append((tok.start[0], start, start + len(tok.string)))
     if not include_sql:
         return found
-    tree = ast.parse(text)
-    statements, bindings = _sql_bindings(tree)
-    fragments = {
-        part for node in ast.walk(tree) if isinstance(node, ast.JoinedStr) for part in node.values
-    }
-    for node in ast.walk(tree):
-        if isinstance(node, ast.JoinedStr):
-            sql, original, substitutions = _sql_template(
-                text, node, bindings if node in statements else {}
-            )
-        elif (
-            isinstance(node, ast.Constant) and isinstance(node.value, str) and node not in fragments
-        ):
-            sql = original = node.value
-            substitutions = []
-        else:
-            continue
-        spans = _sql_literal_comments(sql, executed=node in statements)
-        for _, start, end in spans:
-            origin, value, start, end = _comment_origin(node, original, substitutions, start, end)
+    for statement in sql_statements(ast.parse(text), text).values():
+        for _, start, end in sql_comments(statement.sql):
+            origin, value, start, end = statement.origin(start, end)
             line = lines[origin.lineno - 1]
             base = offsets[origin.lineno - 1] + len(line.encode()[: origin.col_offset].decode())
             source = ast.get_source_segment(text, origin)

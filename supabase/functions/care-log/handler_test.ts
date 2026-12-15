@@ -284,6 +284,19 @@ Deno.test("care-log: multi-action quick log, local event and grounded thank-you"
   }
 });
 
+Deno.test("care-log: stores 280 code points unchanged and falls back at 281", async () => {
+  const { post, deps, store } = setup();
+  const limit = "a".repeat(276) + "🌱abc";
+  for (const text of [limit, limit + "d"]) {
+    deps.anthropic.fetch = () => Promise.resolve(Response.json({ content: [{ type: "text", text }] }));
+    await post(LOG);
+  }
+  assertEquals(store.replies.map(({ content, error }) => [content, error]), [
+    [limit, null],
+    ["Thank you for the water! That is 14 days in a row. I will need water again in about 3 days.", "reply too long"],
+  ]);
+});
+
 Deno.test("care-log: card answer and replay include the same three rows, one Claude call", async () => {
   const { post, store, prompts, counts } = setup();
   const body = { ...LOG, source_message_id: 118, idempotency_key: KEY, note: "  " };

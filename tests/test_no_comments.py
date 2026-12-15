@@ -1,3 +1,4 @@
+import ast
 import importlib.util
 from pathlib import Path
 
@@ -113,7 +114,7 @@ def test_unmatched_apostrophe_in_dollar_body_cannot_hide_a_comment():
     assert found("a.sql", text) == ["-- inside", "-- after"]
 
 
-def test_python_sql_statements_and_column_lists_use_the_sql_lexer():
+def test_python_sql_and_column_lists_are_checked_only_when_executed():
     source = """
 columns = '''
     device_id TEXT NOT NULL,
@@ -123,7 +124,49 @@ columns = '''
 schema = "CREATE TABLE sample (id INTEGER /* note */)"
 query = "SELECT '-- data', '/* data */' FROM sample -- query"
 """
+    assert found("a.py", source) == []
+    source += """
+db.executescript(f"CREATE TABLE readings ({columns})")
+db.execute(schema)
+db.execute(query)
+"""
     assert found("a.py", source) == ["-- receipt time", "/* note */", "-- query"]
+
+
+def test_sql_like_labels_and_bound_values_are_never_statements(tmp_path, monkeypatch):
+    source = """
+label = "Select 24h view -- last week"
+plant = "fern"
+hint = f"Select {plant} -- then save"
+cur.execute("SELECT ?", (label,))
+label = "Select a, b -- done"
+cur.execute("SELECT ?", (label,))
+note = "Update 3 rows -- done"
+action = "Delete from list -- undo"
+title = "CREATE TABLE notes -- draft"
+unused = "SELECT 1 /* data */ -- trailing"
+cur.execute("SELECT ?", ("Select 1, 2 -- note",))
+cur.execute("SELECT :text", {"text": f"SELECT {plant} /* data */"})
+cur.executemany("INSERT INTO labels VALUES (?)", [("CREATE TABLE notes -- draft",), (label,)])
+"""
+    path = tmp_path / "ui.py"
+    path.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(no_comments, "tracked_files", lambda: [path])
+    assert no_comments.main([]) == 0
+
+
+def test_original_outbox_column_comments_are_reported_once_at_their_definitions():
+    path = Path(__file__).resolve().parents[1] / "src" / "olvar_gateway" / "buffer.py"
+    source = path.read_text(encoding="utf-8")
+    expected = []
+    for column, comment in [
+        ("recorded_at_us INTEGER,", "-- UTC epoch microseconds; NULL until the clock is trusted"),
+        ("wall_us        INTEGER,", "-- best-effort wall time at receipt (unsynced fallback)"),
+    ]:
+        source = source.replace(column, f"{column}            {comment}", 1)
+        start = source.index(comment)
+        expected.append((source.count("\n", 0, start) + 1, start, start + len(comment)))
+    assert no_comments.comments_in(path, source) == expected
 
 
 def test_python_ordinary_text_is_not_sql():
@@ -243,12 +286,14 @@ def test_sql_templates_preserve_quote_context_and_report_comments_once():
 schema = f"CREATE TABLE {table} (id INTEGER) -- note"
 query = f"SELECT /* first */ '{value} -- data', '{value} /* data */' FROM t /* last */"
 label = f"temperature {value} -- humidity #1"
+db.executescript(schema)
+db.execute(query)
 """
     assert found("a.py", source) == ["-- note", "/* first */", "/* last */"]
 
 
 def test_sql_template_reports_the_comment_after_an_identical_quoted_value():
-    source = """query = f"SELECT '{value} /* same */' FROM t /* same */" """
+    source = """query = f"SELECT '{value} /* same */' FROM t /* same */"\ndb.execute(query)"""
     start = source.rindex("/* same */")
     assert no_comments.python_comments(source) == [(1, start, start + len("/* same */"))]
 
@@ -293,13 +338,103 @@ message = "ordinary -- prose"
     assert found("a.py", source) == ["-- finish"]
 
 
-def test_select_statements_are_recognized_outside_calls():
+def test_select_statements_require_an_execution_site():
     source = """
 query = "SELECT t.id, t.name FROM plants t -- lookup"
 probe = "SELECT /* probe */ 1"
 names = "SELECT name /* column */ FROM plants"
 """
+    assert found("a.py", source) == []
+    source += "db.execute(query)\ndb.execute(probe)\ndb.execute(names)\n"
     assert found("a.py", source) == ["-- lookup", "/* probe */", "/* column */"]
+
+
+def test_concatenated_and_interpolated_fragments_resolve_transitively():
+    source = """
+db.execute("SELECT 1" + " -- note")
+start = "VACUUM "
+statement = start + "-- cleanup"
+db.execute(statement)
+script = "BEGIN"
+script += " /* transaction */"
+db.executescript(script)
+def outer(db):
+    part = "1" + " /* inner */"
+    fragment = f"{part}"
+    def inner():
+        db.execute(f"SELECT {fragment:}" + " /* last */")
+"""
+    assert found("a.py", source) == [
+        "-- note",
+        "-- cleanup",
+        "/* transaction */",
+        "/* inner */",
+        "/* last */",
+    ]
+
+
+def test_class_constants_resolve_by_class_and_receiver():
+    source = """
+class Queries:
+    STMT = "BEGIN -- start"
+    TABLE = "t /* target */"
+    INSERT = f"INSERT INTO {TABLE}" + " VALUES (?)"
+    def save(self, db, rows):
+        db.executemany(self.INSERT, rows)
+    @classmethod
+    def finish(cls, db):
+        db.executescript(cls.END)
+    END = "COMMIT -- end"
+db.execute(Queries.STMT)
+"""
+    assert found("a.py", source) == ["-- start", "/* target */", "-- end"]
+
+
+def test_unresolved_interpolations_are_opaque_to_the_sql_lexer():
+    source = """
+db.execute(f"SELECT {lookup('-- data')} /* real */")
+db.execute(f"SELECT '{lookup('quote')}' /* after */")
+db.execute(f"SELECT -{value}- x, /{value}* y")
+"""
+    assert found("a.py", source) == ["/* real */", "/* after */"]
+
+
+def test_loop_variables_shadow_labels_in_interpolated_queries():
+    source = """
+table = "Select 24h view -- last week"
+[db.execute(f"SELECT * FROM {table} /* item */") for table in available]
+for table in available:
+    db.execute(f"SELECT * FROM {table} /* query */")
+"""
+    assert found("a.py", source) == ["/* item */", "/* query */"]
+
+
+def test_unknown_statement_is_unresolved_even_with_literal_parameters():
+    source = """
+def run(db, statement):
+    db.execute(statement, ("SELECT 1 -- data",))
+"""
+    assert not no_comments.sql_statements(ast.parse(source), source)
+    assert found("a.py", source) == []
+
+
+def test_every_tracked_python_database_call_has_a_resolved_statement():
+    unresolved = []
+    for path in no_comments.tracked_files():
+        if path.suffix != ".py":
+            continue
+        text = path.read_text(encoding="utf-8")
+        tree = ast.parse(text)
+        resolved = no_comments.sql_statements(tree, text)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"execute", "executemany", "executescript"}
+                and node not in resolved
+            ):
+                unresolved.append(f"{path}:{node.lineno}: {ast.unparse(node)}")
+    assert not unresolved
 
 
 def test_exported_requirements_only_have_a_generated_header():
@@ -312,7 +447,7 @@ def test_exported_requirements_only_have_a_generated_header():
 
 def test_fix_reports_embedded_sql_without_rewriting_it(tmp_path, monkeypatch, capsys):
     py = tmp_path / "sample.py"
-    source = 'sql = "CREATE TABLE t (id INTEGER) -- note"\n'
+    source = 'sql = "CREATE TABLE t (id INTEGER) -- note"\ndb.execute(sql)\n'
     py.write_text(source, encoding="utf-8")
     monkeypatch.setattr(no_comments, "tracked_files", lambda: [py])
     assert no_comments.main(["--fix"]) == 1

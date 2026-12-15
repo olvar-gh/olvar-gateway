@@ -118,7 +118,7 @@ async function thankOwner(deps: Deps, result: CareLogResult, now: Date, startedA
     const remaining = startedAt + (anthropic.budgetMs ?? DEFAULT_BUDGET_MS) - (anthropic.now ?? Date.now)();
     if (remaining <= 0) throw new AnthropicError("timeout", false);
     const reply = await chatCompletion(anthropic, prompt, Math.min(anthropic.timeoutMs, remaining));
-    if (reply.content.length > PROACTIVE_MAX_CHARS) throw new AnthropicError("reply too long", false);
+    if (Array.from(reply.content).length > PROACTIVE_MAX_CHARS) throw new AnthropicError("reply too long", false);
     text = {
       content: stripEmDashes(reply.content),
       model: reply.model,
