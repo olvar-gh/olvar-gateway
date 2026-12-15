@@ -1,6 +1,10 @@
+import codecs
 import importlib.util
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from time import perf_counter
+from types import CodeType
 
 import pytest
 
@@ -15,7 +19,7 @@ LINE = "--"
 BLOCK = "/*"
 
 
-def found(name: str, text: str) -> list[str]:
+def found(name: str, text: str) -> list[str | None]:
     return [message for _, message in no_comments.comments_in(Path(name), text)]
 
 
@@ -658,3 +662,172 @@ def test_fix_reports_embedded_sql_without_rewriting_it(tmp_path, monkeypatch, ca
     assert no_comments.main(["--fix"]) == 1
     assert py.read_text(encoding="utf-8") == source
     assert "sample.py:1: comment not allowed: -- note" in capsys.readouterr().out
+
+
+def assert_sql_trace(source, expected):
+    with closing(sqlite3.connect(":memory:")) as db:
+        traced = []
+        db.set_trace_callback(traced.append)
+        exec(compile(source, "probe.py", "exec"), {"db": db})
+        assert traced == [expected]
+
+
+@pytest.mark.parametrize("arg", ["__QUERY", 'f"{__QUERY}"'])
+@pytest.mark.parametrize("inverse", [False, True], ids=["mangled", "inverse"])
+def test_private_statement_reads_the_constant_python_uses(arg, inverse):
+    clean = "SELECT 1"
+    marker = "SELECT 1 -- hidden"
+    source = f'''__QUERY = "{marker if inverse else clean}"
+_Reader__QUERY = "{clean if inverse else marker}"
+class Reader:
+    def read(self):
+        db.execute({arg})
+Reader().read()
+'''
+    assert_sql_trace(source, clean if inverse else marker)
+    assert no_comments.python_comments(source) == ([] if inverse else [(2, "-- hidden")])
+
+
+def test_private_global_rebinds_the_mangled_constant(tmp_path, monkeypatch, capsys):
+    source = """_Reader__Q = "SELECT 1"
+class Reader:
+    def change(self):
+        global __Q
+        __Q = "SELECT 1 -- rebound"
+Reader().change()
+db.execute(_Reader__Q)
+"""
+    assert_sql_trace(source, "SELECT 1 -- rebound")
+    assert_unknown(source, [7], tmp_path, monkeypatch, capsys)
+
+
+@pytest.mark.parametrize(
+    ("constant", "body"),
+    [
+        ("__Q", "class Outer:\n    class ___: db.execute(__Q)"),
+        ("__doc__", "class Reader:\n    def read(self): db.execute(__doc__)\nReader().read()"),
+        ("_Inner__Q", "class Outer:\n    class __Inner: db.execute(__Q)"),
+        ("_Reader__Q", "class _Reader: (lambda: db.execute(__Q))()"),
+        ("_Reader__Q", "class Reader: [db.execute(__Q) for i in range(1)]"),
+        ("_Reader__Q", "class Reader:\n    class Child(db.execute(__Q) and object): pass"),
+        ("__Q", "class Reader:\n    class Child[T](db.execute(__Q) and list): pass"),
+        ("__Q", "class Reader[T: db.execute(__Q)]: pass\nReader.__type_params__[0].__bound__"),
+    ],
+)
+def test_class_context_for_private_references(constant, body):
+    source = f'{constant} = "SELECT 1 -- hidden"\n{body}'
+    assert_sql_trace(source, "SELECT 1 -- hidden")
+    assert no_comments.python_comments(source) == [(1, "-- hidden")]
+
+
+def compiled_names(code):
+    yield from code.co_names
+    yield from code.co_varnames
+    yield from code.co_cellvars
+    for part in code.co_consts:
+        if isinstance(part, CodeType):
+            yield from compiled_names(part)
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "__Q = 1",
+        "del __Q",
+        "def read(__Q): pass",
+        "import other as __Q",
+        "from other import x as __Q",
+        "def read():\n        global __Q\n        return __Q",
+        "def read(__Q):\n        def inner():\n            nonlocal __Q\n            return __Q",
+        "def __Q(): pass",
+        "class __Q: pass",
+        "for __Q in rows: pass",
+        "with session() as __Q: pass",
+        "try: pass\n    except Error as __Q: pass",
+        "match item:\n        case __Q: pass",
+        "match item:\n        case [*__Q]: pass",
+        "match item:\n        case {**__Q}: pass",
+        "(__Q := 1)",
+        "def read[__Q](): pass",
+    ],
+)
+def test_private_bindings_disqualify_both_spellings(binding):
+    scope = f"class Reader:\n    {binding}"
+    assert "_Reader__Q" in compiled_names(compile(scope, "probe.py", "exec"))
+    source = (
+        f'__Q = "SELECT 1"\n_Reader__Q = "SELECT 2"\n{scope}\n'
+        "db.execute(__Q)\ndb.execute(_Reader__Q)"
+    )
+    assert found("probe.py", source) == [None, None]
+
+
+def test_private_class_type_parameter_disqualifies_both_spellings():
+    scope = "class Reader[__Q]: pass"
+    assert "_Reader__Q" in compiled_names(compile(scope, "probe.py", "exec"))
+    source = f'__Q = "SELECT 1"\n_Reader__Q = "SELECT 2"\n{scope}\n'
+    assert found("probe.py", source + "db.execute(__Q)\ndb.execute(_Reader__Q)") == [None, None]
+
+
+@pytest.mark.parametrize("flags", [[], ["--fix"]])
+def test_python_bom_preserved_and_later_file_checked(flags, tmp_path, monkeypatch, capsys):
+    first = tmp_path / "bom.py"
+    later = tmp_path / "z_later.py"
+    source = codecs.BOM_UTF8 + b'LABEL = 1 # remove\ndb.execute("SELECT 1 -- hidden")\n'
+    first.write_bytes(source)
+    later.write_bytes(b'db.execute("SELECT 2 -- later")\n')
+    monkeypatch.setattr(no_comments, "tracked_files", lambda: [first, later])
+    assert no_comments.main(flags) == 1
+    assert first.read_bytes() == (source.replace(b" # remove", b"") if flags else source)
+    captured = capsys.readouterr()
+    assert not captured.err
+    assert captured.out.splitlines() == [
+        *([] if flags else [f"{first}:1: comment not allowed: # remove"]),
+        f"{first}:2: comment not allowed: -- hidden",
+        f"{later}:1: comment not allowed: -- later",
+    ]
+
+
+@pytest.mark.parametrize("flags", [[], ["--fix"]])
+@pytest.mark.parametrize(
+    ("filename", "source"),
+    [
+        ("null.py", b"x=1\x00"),
+        ("invalid.py", b"\xff"),
+        ("invalid.sql", b"\xff"),
+        ("invalid.toml", b"\xff"),
+        ("invalid.yaml", b"\xff"),
+        ("syntax.py", b"# keep\nif :\n"),
+        ("token.py", b"x = ("),
+    ],
+)
+def test_uncheckable_file_fails_and_scan_continues(
+    filename, source, flags, tmp_path, monkeypatch, capsys
+):
+    first = tmp_path / filename
+    later = tmp_path / "z_later.py"
+    first.write_bytes(source)
+    later.write_bytes(b'db.execute("SELECT 2 -- later")\n')
+    monkeypatch.setattr(no_comments, "tracked_files", lambda: [first, later])
+    assert no_comments.main(flags) == 1
+    assert first.read_bytes() == source
+    captured = capsys.readouterr()
+    assert not captured.err
+    assert captured.out.splitlines() == [
+        f"{first}:1: file cannot be checked",
+        f"{later}:1: comment not allowed: -- later",
+    ]
+
+
+@pytest.mark.parametrize("error", [RecursionError, MemoryError])
+def test_parser_limit_alone_fails_run(error, tmp_path, monkeypatch, capsys):
+    def fail_parse(source):
+        raise error
+
+    path = tmp_path / "deep.py"
+    path.write_bytes(b"x = 1")
+    monkeypatch.setattr(no_comments, "tracked_files", lambda: [path])
+    monkeypatch.setattr(no_comments.ast, "parse", fail_parse)
+    assert no_comments.main([]) == 1
+    captured = capsys.readouterr()
+    assert not captured.err
+    assert captured.out == f"{path}:1: file cannot be checked\n"

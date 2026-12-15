@@ -10,6 +10,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Each release is 
 - New SQLite outbox and dead-letter tables omit SQL comments without changing their columns.
 - The Python checker requires static SQL and flags `--` and `/*` even inside quoted SQL text.
   Pass values containing these markers as bound parameters.
+- The checker resolves class-private names in SQL statements and preserves Python UTF-8 byte
+  order marks under `--fix`. Files it cannot decode or parse fail the check without stopping the scan.
 - Plant replies and fallbacks count Unicode code points so text limits never split a surrogate pair.
 
 ## [0.2.0] - 2026-12-14

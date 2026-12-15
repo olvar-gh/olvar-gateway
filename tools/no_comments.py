@@ -22,21 +22,56 @@ MARKER = re.compile(r"--|/\*")
 PREVIEW = 80
 
 
-def _bindings(tree: ast.Module) -> Counter[str]:
+def _private_name(name: str, owner: str) -> str:
+    if owner and name.startswith("__") and not name.endswith("__"):
+        return f"_{owner}{name}"
+    return name
+
+
+def _bound_names(node: ast.AST):
+    if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        yield node.id
+    elif isinstance(node, ast.arg):
+        yield node.arg
+    elif isinstance(node, ast.alias):
+        yield node.asname or node.name.partition(".")[0]
+    elif isinstance(node, (ast.Global, ast.Nonlocal)):
+        yield from node.names
+    elif isinstance(getattr(node, "name", None), str):
+        yield node.name
+    elif hasattr(ast, "MatchMapping") and isinstance(node, ast.MatchMapping) and node.rest:
+        yield node.rest
+
+
+def _scoped_nodes(tree: ast.Module):
+    stack = [(tree, "")]
+    while stack:
+        node, owner = stack.pop()
+        yield node, owner
+        if isinstance(node, ast.ClassDef):
+            inner = node.name.lstrip("_")
+            params = getattr(node, "type_params", ())
+            header = "" if params else owner
+            stack.extend((child, owner) for child in node.decorator_list)
+            stack.extend((child, header) for child in node.bases + node.keywords)
+            for param in params:
+                yield param, inner
+                stack.extend((child, header) for child in ast.iter_child_nodes(param))
+            stack.extend((child, inner) for child in node.body)
+        else:
+            stack.extend((child, owner) for child in ast.iter_child_nodes(node))
+
+
+def _resolve_names(tree: ast.Module) -> Counter[str]:
     counts: Counter[str] = Counter()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            counts[node.id] += 1
-        elif isinstance(node, ast.arg):
-            counts[node.arg] += 1
-        elif isinstance(node, ast.alias):
-            counts[node.asname or node.name.partition(".")[0]] += 1
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            counts.update(node.names)
-        elif isinstance(getattr(node, "name", None), str):
-            counts[node.name] += 1
-        elif hasattr(ast, "MatchMapping") and isinstance(node, ast.MatchMapping) and node.rest:
-            counts[node.rest] += 1
+    for node, owner in _scoped_nodes(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            node.id = _private_name(node.id, owner)
+        for name in _bound_names(node):
+            counts[name] += 1
+            resolved = _private_name(name, owner)
+            if resolved != name:
+                counts[resolved] += 1
     return counts
 
 
@@ -62,7 +97,7 @@ def _parts(node: ast.expr) -> list[ast.Constant | str] | None:
 
 
 def _constants(tree: ast.Module) -> dict[str, ast.expr]:
-    counts = _bindings(tree)
+    counts = _resolve_names(tree)
     candidates = {}
     dependencies = TopologicalSorter()
     for stmt in tree.body:
@@ -239,6 +274,7 @@ def _python_spans(text: str) -> list[tuple[int, int, int]]:
 
 
 def python_comments(text: str) -> list[tuple[int, str | None]]:
+    text = text.removeprefix("\ufeff")
     by_line = defaultdict(list)
     for row, start, end in _python_spans(text):
         by_line[row].append(text[start:end])
@@ -407,9 +443,27 @@ def strip(text: str, spans: list[tuple[int, int, int]]) -> str:
 
 def tracked_files() -> list[Path]:
     out = subprocess.run(
-        ["git", "ls-files", "-z"], check=True, capture_output=True, text=True
+        ["git", "ls-files", "-z"], check=True, capture_output=True, errors="surrogateescape"
     ).stdout
     return [Path(p) for p in out.split("\0") if p]
+
+
+def _check_file(path: Path, fix: bool) -> list[tuple[int, str | None]]:
+    original = text = path.read_text(encoding="utf-8")
+    if fix and path.suffix in FIXABLE:
+        if path.suffix == ".py":
+            source = text.removeprefix("\ufeff")
+            spans = _python_spans(source)
+            if spans:
+                ast.parse(source)
+                bom = "\ufeff" if original.startswith("\ufeff") else ""
+                text = bom + strip(source, spans)
+        else:
+            text = strip(text, hash_comments(text, toml=path.suffix == ".toml"))
+    reports = comments_in(path, text)
+    if text != original:
+        path.write_text(text, encoding="utf-8")
+    return reports
 
 
 def main(argv: list[str]) -> int:
@@ -418,16 +472,20 @@ def main(argv: list[str]) -> int:
     for path in tracked_files():
         if path.suffix not in {".py", ".sql"} | HASH_LANGUAGES or not path.is_file():
             continue
-        text = path.read_text(encoding="utf-8")
-        if fix and path.suffix in FIXABLE:
-            if path.suffix == ".py":
-                spans = _python_spans(text)
-            else:
-                spans = hash_comments(text, toml=path.suffix == ".toml")
-            if spans:
-                text = strip(text, spans)
-                path.write_text(text, encoding="utf-8")
-        reports = comments_in(path, text)
+        try:
+            reports = _check_file(path, fix)
+        except (
+            OSError,
+            SyntaxError,
+            tokenize.TokenError,
+            ValueError,
+            RecursionError,
+            OverflowError,
+            MemoryError,
+        ):
+            print(f"{path}:1: file cannot be checked")
+            failures += 1
+            continue
         failures += len(reports)
         for line, message in reports:
             if message is None:
