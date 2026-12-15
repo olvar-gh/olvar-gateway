@@ -15,24 +15,28 @@ SQL_START = re.compile(
     r"(?:CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX|VIEW|TRIGGER|FUNCTION)|"
     r"ALTER\s+TABLE|DROP\s+TABLE|INSERT(?:\s+OR\s+\w+)?\s+INTO|DELETE\s+FROM|"
     r"UPDATE\s+\w+\s+SET|WITH\s+\w+\s+AS|PRAGMA|"
-    r"""SELECT(?=\s*(?:[0-9*'("$?]|\w+\s*\()|.*\bFROM\b)|"""
+    r"""SELECT(?=\s*(?:(?:DISTINCT|ALL)\s+)?(?:[0-9*'("$?]|\w+\s*\(|"""
+    r"\w+(?:\.\w+)*\s*(?:,|\bAS\b|\bFROM\b)))|"
     r'(?:"[^"]+"|\w+)\s+(?:INTEGER|REAL|TEXT|BLOB|NUMERIC)'
     r"(?=\s*(?:,|NOT\s+NULL|PRIMARY\s+KEY|DEFAULT))"
     r")\b",
-    re.IGNORECASE | re.DOTALL,
+    re.IGNORECASE,
 )
 
 
-def _sql_literal_comments(sql: str) -> list[tuple[int, int, int]]:
+def _sql_literal_comments(sql: str, *, executed: bool) -> list[tuple[int, int, int]]:
     if "--" not in sql and "/*" not in sql:
         return []
     spans = sql_comments(sql)
-    first = 0
+    if executed or not spans:
+        return spans
+    parts = []
+    cursor = 0
     for _, start, end in spans:
-        if sql[first:start].strip():
-            break
-        first = end
-    return spans if SQL_START.match(sql[first:].lstrip()) else []
+        parts.append(sql[cursor:start])
+        cursor = end
+    parts.append(sql[cursor:])
+    return spans if SQL_START.match(" ".join(parts).lstrip()) else []
 
 
 def python_comments(text: str, *, include_sql: bool = True) -> list[tuple[int, int, int]]:
@@ -52,11 +56,20 @@ def python_comments(text: str, *, include_sql: bool = True) -> list[tuple[int, i
         found.append((tok.start[0], start, start + len(tok.string)))
     if not include_sql:
         return found
-    for node in ast.walk(ast.parse(text)):
+    tree = ast.parse(text)
+    statements = {
+        call.args[0]
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr in {"execute", "executemany", "executescript"}
+        and call.args
+    }
+    for node in ast.walk(tree):
         if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
             continue
         sql = node.value
-        spans = _sql_literal_comments(sql)
+        spans = _sql_literal_comments(sql, executed=node in statements)
         if not spans:
             continue
         line = lines[node.lineno - 1]

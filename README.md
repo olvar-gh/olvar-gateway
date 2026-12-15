@@ -10,23 +10,23 @@ Raspberry Pi gateway and Supabase backend for Olvar, the houseplant you can talk
 
 Olvar turns a houseplant into someone you can talk to. A small sensor in the pot measures soil moisture, light,
 temperature and humidity, and the plant tells you how it feels, asks for water and answers your questions.
-This repository is the middle of that system: a Raspberry Pi service that carries every reading from your home
-network into Supabase, and the backend that gives the plant its mood, its care history and its voice.
+This repository contains the Raspberry Pi service that uploads readings to Supabase and the backend that
+gives the plant its mood, its care history and its voice.
 
 ## Highlights
 
-- **No reading is lost.** Every MQTT message is validated against a versioned contract and committed to a SQLite
-  outbox before upload, so Wi-Fi drops, reboots and Supabase outages only delay data.
+- **Offline buffering.** The gateway saves validated readings in SQLite and retries uploads after outages.
+  A full outbox drops the oldest rows. Readings older than 89 days move to the dead-letter table.
 - **A plant with a mood.** Postgres turns live readings and species thresholds into one mood, such as thriving,
   thirsty, too cold, needs light or offline, that every client shows the same way.
 - **Care that counts.** Log watering and other care from the chat; care days, a streak and the next watering
   estimate are computed in SQL, and a finished day never changes afterwards.
-- **It speaks first.** Every five minutes the agent sends welcomes, care prompts, check-ins, reminders, morning
-  summaries and weekly insights in the plant's local time, respects quiet hours and pushes them to iOS and the web.
-- **It answers as the plant.** Chat replies come from Claude in the first person, grounded in the latest readings
-  and recent care, with quick replies for the next step.
-- **Private and resilient.** Owner-only row level security on every table, and without Anthropic or push keys
-  everything still works with deterministic text.
+- **It speaks first.** Every five minutes the agent checks for prompts, check-ins, reminders and summaries
+  due in the plant's time zone. It respects quiet hours and skips push channels without credentials.
+- **It answers as the plant.** Claude uses recent readings and care history to answer in the first person.
+  Quick replies suggest what to ask next. Without an Anthropic key, the plant uses built-in replies.
+- **Private plant data.** Row-level security limits access to each owner's plants, readings and conversations.
+  All signed-in users can read the shared species presets.
 
 ## How the pieces fit
 
@@ -90,14 +90,19 @@ You need [uv](https://docs.astral.sh/uv/), Docker and the [Supabase CLI](https:/
    E2E_SYNC_FLAG=$(mktemp) uv run python tests/e2e/gateway_main.py
    ```
 
-5. Run a fake ESP32 in a second terminal. It sends a reading every 2 seconds, one simulated minute each.
+5. Run a fake ESP32 in a second terminal. It sends three readings, two seconds apart.
 
    ```sh
-   uv run python tools/fake_esp32.py --device-id olvar-a1b2c3 --password olvar-dev --interval 2 --speed 60
+   uv run python tools/fake_esp32.py --device-id olvar-a1b2c3 --password olvar-dev --interval 2 --speed 60 --count 3
    ```
 
-The gateway logs every upload, and `uv run python -m olvar_gateway status` (with `.env` loaded) shows the queue
-draining to `queue_depth: 0`. Local [Studio](http://127.0.0.1:54323) shows the rows arriving in `readings`.
+6. Check the outbox in the second terminal. Once the uploads finish, expect `queue_depth: 0` and
+   `dead_letters: 0`. Open `public.readings` in local [Studio](http://127.0.0.1:54323) to confirm the three new rows.
+
+   ```sh
+   set -a; . ./.env; set +a
+   uv run python -m olvar_gateway status
+   ```
 
 > [!NOTE]
 > The launcher in step 4 exists because a laptop has no systemd clock sync flag. A plain
@@ -136,7 +141,7 @@ effect in section 10 of the [agent contract](contracts/agent.v1.md).
 
 ## Development
 
-CI runs these checks on every push and pull request:
+CI runs these checks on pull requests and pushes to `main`.
 
 ```sh
 uv sync --locked
