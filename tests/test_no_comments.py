@@ -409,6 +409,179 @@ for table in available:
     assert found("a.py", source) == ["/* item */", "/* query */"]
 
 
+def test_sibling_branches_do_not_share_statement_or_parameter_bindings():
+    source = """
+stmt = "SELECT 1 -- hidden"
+if show_label:
+    stmt = "Select 24h view -- last week"
+    db.execute("SELECT ?", (stmt,))
+else:
+    db.execute(stmt)
+"""
+    assert found("a.py", source) == ["-- hidden"]
+
+
+def test_statement_after_a_branch_checks_all_reaching_definitions():
+    source = """
+stmt = "SELECT id FROM outbox -- every row"
+if limit:
+    stmt = "SELECT id FROM outbox LIMIT 10"
+db.execute(stmt)
+stmt = "label -- overwritten"
+if active:
+    stmt = "SELECT 1 -- executed"
+else:
+    stmt = "SELECT 2 -- alternate"
+db.execute(stmt)
+try:
+    stmt = "SELECT 3 -- success"
+except ValueError:
+    stmt = "SELECT 4 -- failure"
+db.execute(stmt)
+"""
+    assert found("a.py", source) == [
+        "-- every row",
+        "-- executed",
+        "-- alternate",
+        "-- success",
+        "-- failure",
+    ]
+
+
+def test_branch_bindings_flow_through_concatenations_and_formatted_fragments():
+    source = """
+part = "1 /* default */"
+if flag:
+    part = "2 /* override */"
+statement = "SELECT " + f"{part:s}"
+db.executescript(statement)
+"""
+    assert found("a.py", source) == ["/* default */", "/* override */"]
+
+
+def test_branch_return_does_not_turn_a_bound_label_into_a_statement():
+    source = """
+def run(db, show_label):
+    stmt = "SELECT 1 -- statement"
+    if show_label:
+        stmt = "Select 24h view -- label"
+        return db.execute("SELECT ?", (stmt,))
+    return db.execute(stmt)
+"""
+    assert found("a.py", source) == ["-- statement"]
+
+
+def test_fragments_from_different_arms_are_never_spliced_together():
+    source = """
+if active:
+    prefix, value = "SELECT '", "name -- data'"
+else:
+    prefix, value = "SELECT ", "1 /* real */"
+db.execute(prefix + f"{value}")
+"""
+    assert found("a.py", source) == ["/* real */"]
+
+
+def test_try_bindings_can_reach_handlers_and_finally_even_on_early_exit():
+    source = """
+def run(db):
+    try:
+        stmt = "SELECT 1 -- handler"
+        raise ValueError()
+    except ValueError:
+        db.execute(stmt)
+    try:
+        stmt = "SELECT 2 -- finally"
+        return True
+    finally:
+        db.execute(stmt)
+"""
+    assert found("a.py", source) == ["-- handler", "-- finally"]
+
+
+def test_loop_body_can_execute_a_binding_from_the_previous_iteration():
+    source = """
+stmt = "SELECT 1"
+for item in items:
+    db.execute(stmt)
+    stmt = "SELECT 2 -- next"
+"""
+    assert found("a.py", source) == ["-- next"]
+
+
+def test_loop_match_and_with_bindings_reach_the_following_statement():
+    source = """
+stmt = "SELECT 1 -- initial"
+for item in items:
+    stmt = "SELECT 2 -- item"
+while more():
+    stmt = "SELECT 3 -- repeat"
+match mode:
+    case "refresh":
+        stmt = "SELECT 4 -- refresh"
+db.execute(stmt)
+with connection() as db:
+    stmt = "SELECT 5 -- inside"
+db.execute(stmt)
+"""
+    assert found("a.py", source) == [
+        "-- initial",
+        "-- item",
+        "-- repeat",
+        "-- refresh",
+        "-- inside",
+    ]
+
+
+def test_loop_iterables_are_resolved_before_their_targets_are_bound():
+    source = """
+stmt = "SELECT 1 -- iterable"
+for stmt in db.execute(stmt):
+    pass
+query = "SELECT 2 -- comprehension"
+rows = [query for query in db.execute(query)]
+"""
+    assert found("a.py", source) == ["-- iterable", "-- comprehension"]
+
+
+def test_unpacking_reads_all_values_before_rebinding_and_clears_stale_labels():
+    source = """
+stmt = "Select 24h view -- last week"
+label, stmt = stmt, "SELECT ?"
+db.execute(stmt, (label,))
+label, count = "1", 2
+db.execute(f"SELECT {label}")
+stmt, label = "SELECT ? -- query", "Select 24h view -- last week"
+db.execute(stmt, (label,))
+pair = ["SELECT ? -- nested", "Select 1 -- data"]
+[unused, (stmt, label)] = 1, pair
+db.execute(stmt, (label,))
+stmt, *labels = "SELECT ? -- starred", "title -- data", "value"
+db.execute(stmt, labels[:1])
+"""
+    assert found("a.py", source) == ["-- query", "-- nested", "-- starred"]
+
+
+def test_identity_string_format_preserves_the_fragment_source():
+    source = """
+cols = "1 /* hidden */"
+db.execute(f"SELECT {cols:s}")
+"""
+    start = source.index("/* hidden */")
+    assert no_comments.python_comments(source) == [(2, start, start + len("/* hidden */"))]
+
+
+def test_embedded_sqlite_identifier_quoting_is_separate_from_postgres():
+    source = """
+db.execute("SELECT 1 AS [plant's id] -- hidden")
+db.execute("SELECT 1 AS `state -- today`")
+db.execute("SELECT 1 AS [a /* label */] /* outside */")
+db.execute("SELECT 1 AS `it``s -- quoted` -- after")
+"""
+    assert found("a.py", source) == ["-- hidden", "/* outside */", "-- after"]
+    assert found("a.sql", "SELECT ARRAY[1 /* element */]") == ["/* element */"]
+
+
 def test_unknown_statement_is_unresolved_even_with_literal_parameters():
     source = """
 def run(db, statement):
@@ -416,6 +589,18 @@ def run(db, statement):
 """
     assert not no_comments.sql_statements(ast.parse(source), source)
     assert found("a.py", source) == []
+
+
+def test_unknown_branch_is_not_hidden_by_a_resolved_alternative():
+    source = """
+def run(db, stmt):
+    if active:
+        stmt = "SELECT 1 -- known"
+    db.execute(stmt)
+"""
+    (result,) = no_comments.sql_statements(ast.parse(source), source).values()
+    assert None in result.alternatives
+    assert found("a.py", source) == ["-- known"]
 
 
 def test_every_tracked_python_database_call_has_a_resolved_statement():
@@ -431,7 +616,7 @@ def test_every_tracked_python_database_call_has_a_resolved_statement():
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
                 and node.func.attr in {"execute", "executemany", "executescript"}
-                and node not in resolved
+                and (node not in resolved or None in resolved[node].alternatives)
             ):
                 unresolved.append(f"{path}:{node.lineno}: {ast.unparse(node)}")
     assert not unresolved
