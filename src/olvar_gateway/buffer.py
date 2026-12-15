@@ -29,7 +29,7 @@ _COLUMNS: Final = """
     boot_id        TEXT    NOT NULL,
     seq            INTEGER NOT NULL,
     uptime_ms      INTEGER NOT NULL,
-    recorded_at_us INTEGER,            -- UTC epoch microseconds; NULL until the clock is trusted
+    recorded_at_us INTEGER,
     temperature_c  REAL,
     humidity_pct   REAL,
     lux            REAL,
@@ -38,7 +38,7 @@ _COLUMNS: Final = """
     clock_source   TEXT    NOT NULL,
     mono_ns        INTEGER NOT NULL,
     pi_boot_id     TEXT    NOT NULL,
-    wall_us        INTEGER,            -- best-effort wall time at receipt (unsynced fallback)
+    wall_us        INTEGER,
     enqueued_at_us INTEGER NOT NULL,
     attempts       INTEGER NOT NULL DEFAULT 0,
     last_error     TEXT,
@@ -86,7 +86,7 @@ class Outbox:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._max_rows = max_rows
         self._now = now
-        self._lock = threading.Lock()  # paho's thread puts while the uploader thread reads
+        self._lock = threading.Lock()
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=FULL")
@@ -234,7 +234,6 @@ class Outbox:
                 if wall is not None:
                     updates.append((_to_us(wall), "backfilled", row_id))
             else:
-                # An earlier boot that never synced: its best-effort time is all we will ever have.
                 fallback = wall_us if wall_us is not None else _to_us(self._now())
                 updates.append((fallback, "unsynced", row_id))
         if updates:

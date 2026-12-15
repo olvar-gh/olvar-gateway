@@ -1,14 +1,3 @@
--- late_rows_ignored around a retention run (fix to 20261116000200_rollups.sql).
---
--- Rows received within the 2-minute watermark lag when apply_retention() runs were miscounted:
---   * a late row recorded into an already sealed bucket before sealed_before was deleted by retention before any
---     refresh counted it (undercount);
---   * a row that retention summarised into a bucket it then sealed (the local day straddling the cut) was later
---     counted as late by the next refresh, because its received_at was still ahead of the watermark (overcount).
--- apply_retention() now classifies every visible row received after the watermark against the seal state as it was
--- before this run, and records those row ids so the next refresh does not classify them again. A row committed
--- after retention with an older received_at (its upload transaction started before ours) is not recorded, so the
--- next refresh still counts it.
 
 create table public.rollup_late_checked (
   reading_id bigint primary key
@@ -44,15 +33,14 @@ create or replace function public.rollup_catch_up() returns void
 declare
   v_prev timestamptz;
   v_lo timestamptz;
-  v_hi timestamptz := now() - interval '2 minutes';   -- lag: received_at = insert txn start, upload txns are short
+  v_hi timestamptz := now() - interval '2 minutes';
   v_dev text[];
   v_hours timestamptz[];
   v_days date[];
 begin
   select processed_until into v_prev from public.rollup_state where id for update;
-  v_lo := v_prev - interval '10 minutes';              -- overlap; recompute is idempotent
+  v_lo := v_prev - interval '10 minutes';
 
-  -- counting starts at v_prev, not v_lo, so the overlap never counts a row twice
   perform public.rollup_count_late(v_prev, v_hi);
   delete from public.rollup_late_checked c
   where not exists (select 1 from public.readings r where r.id = c.reading_id and r.received_at > v_hi);
@@ -73,8 +61,6 @@ begin
   update public.rollup_state set processed_until = greatest(v_prev, v_hi) where id;
 end $$;
 
--- Unchanged from 20261116000200 except the lag-window step after rollup_catch_up(). It must run before any bucket
--- is sealed or raw row deleted, so rows are classified against the seals that existed when they arrived.
 create or replace function public.apply_retention() returns void
   language plpgsql security definer set search_path = '' as $$
 declare
@@ -85,7 +71,6 @@ declare
 begin
   perform pg_catalog.pg_advisory_xact_lock(727001);
   perform pg_catalog.set_config('lock_timeout', '60s', true);
-  -- waits for in-flight uploads and blocks new ones, so every statement below sees the same raw rows
   lock table public.readings in share row exclusive mode;
 
   perform public.rollup_catch_up();
@@ -104,7 +89,6 @@ begin
   cross join lateral (select coalesce(p.timezone, 'UTC') as tz) x
   left join public.rollup_seals s on s.device_id = d.id;
 
-  -- recomputed straight from raw regardless of received_at: the watermark lag would miss rows received just now
   select coalesce(array_agg(t.device_id), '{}'), coalesce(array_agg(t.hour), '{}') into v_dev, v_hours
   from (select distinct r.device_id, date_trunc('hour', r.recorded_at, 'UTC') as hour
         from pg_temp.rollup_cuts c

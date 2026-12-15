@@ -21,7 +21,7 @@ BOOT_ID_FILE: Final = Path("/proc/sys/kernel/random/boot_id")
 
 @dataclass(frozen=True)
 class Stamp:
-    wall: datetime | None  # best-effort wall time; trustworthy only when `synced`
+    wall: datetime | None
     mono_ns: int
     pi_boot_id: str
     synced: bool
@@ -57,8 +57,6 @@ class Clock:
         return self._sync_flag.exists()
 
     def now(self) -> Stamp:
-        # Check the flag first: a sync landing mid-sample then yields an unsynced stamp (held
-        # and backfilled) instead of pre-correction wall time marked as trusted.
         synced = self.synced()
         mono = self._mono_ns()
         return Stamp(wall=self._wall(), mono_ns=mono, pi_boot_id=self._boot_id, synced=synced)

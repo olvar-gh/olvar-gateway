@@ -1,6 +1,6 @@
 [project]
 name = "olvar-gateway"
-version = "0.1.0"
+version = "0.2.0"
 description = "Raspberry Pi gateway: ESP32 telemetry over MQTT -> durable SQLite outbox -> Supabase"
 readme = "README.md"
 license = "MIT"

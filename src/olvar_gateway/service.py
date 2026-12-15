@@ -52,7 +52,6 @@ HTTP_TIMEOUT_S: Final = 15.0
 STATUSES: Final = frozenset({"online", "offline"})
 _TOPIC_RE: Final = re.compile(r"olvar/v1/([^/]+)/(telemetry|status)")
 _DEVICE_ID_RE: Final = re.compile(DEVICE_ID_PATTERN)
-# Device fields where None is a value to store, not "nothing to send".
 _NULLABLE_FIELDS: Final = frozenset({"status_changed_at", "climate_sensor"})
 
 
@@ -126,8 +125,6 @@ class DeviceFirstWriter:
             self._confirmed.add(device_id)
         result = self._writer.upsert_readings(rows)
         if any(reason.startswith("23503") for reason in result.rejected.values()):
-            # A device row vanished after we confirmed it; recreate it next time instead of
-            # dead-lettering valid readings. Rows already stored are re-sent idempotently.
             self._confirmed.clear()
             return UploadResult("retryable", "data", result.status, "23503", result.message)
         return result
@@ -175,8 +172,6 @@ class Service:
         self._last_depth: int | None = None
         self.counters: Counter[str] = Counter()
 
-    # --- intake (paho's thread) -------------------------------------------------------------
-
     def handle_message(self, topic: str, payload: bytes, retained: bool = False) -> None:
         match = _TOPIC_RE.fullmatch(topic)
         if match is None:
@@ -191,7 +186,6 @@ class Service:
     def _telemetry(self, topic: str, device_id: str, payload: bytes, retained: bool) -> None:
         stamp = self._clock.now()
         if retained:
-            # Its sampling time is unknown; stamping it now would invent a reading.
             self._invalid(device_id, "retained_telemetry", "devices must not retain telemetry")
             return
         try:
@@ -212,7 +206,7 @@ class Service:
             device_id,
             fw=telemetry.fw,
             last_seen_at=row.recorded_at,
-            climate_sensor=telemetry.climate_sensor,  # None clears it: the latest message wins
+            climate_sensor=telemetry.climate_sensor,
         )
         self._wake.set()
 
@@ -263,8 +257,6 @@ class Service:
                 "suppressed": suppressed,
             },
         )
-
-    # --- delivery (uploader thread) ---------------------------------------------------------
 
     def tick(self) -> float:
         """One round of delivery. Returns the seconds until the next round is due.
@@ -336,8 +328,6 @@ class Service:
             if result.outcome == "retryable":
                 unsent.update(part)
                 failed = True
-                # Once per kind of failure, like the uploader: a PGRST204 here usually means the Pi
-                # runs a release whose migration was not pushed yet.
                 if result.error_class != self._device_error:
                     log.error(
                         "device %s update failed, will retry: %s", device_id, result.describe()
@@ -383,12 +373,9 @@ class Service:
                 if remaining <= 0 or not self._wake.wait(remaining):
                     break
                 self._wake.clear()
-                # A new row must not cut a backoff short, or a down Supabase gets one call per row.
                 if not self._backing_off:
                     self._upload_due = 0.0
                     break
-
-    # --- lifecycle --------------------------------------------------------------------------
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="uploader", daemon=True)

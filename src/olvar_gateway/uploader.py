@@ -38,7 +38,6 @@ BACKOFF_MIN_S: Final = 1.0
 BACKOFF_MAX_S: Final = 300.0
 
 Outcome = Literal["ok", "retryable", "permanent"]
-# network | server | rate_limited | auth | not_found | schema | client | data
 ErrorClass = str
 
 
@@ -49,7 +48,6 @@ class UploadResult:
     status: int | None = None
     code: str | None = None
     message: str = ""
-    # permanent only: index into the sent rows -> reason. Rows not listed were stored.
     rejected: dict[int, str] = field(default_factory=dict)
 
     @property
@@ -74,7 +72,6 @@ class _Keep(Enum):
     KEEP = "keep"
 
 
-# Default for nullable device columns: leave the stored value alone (None would clear it).
 KEEP: Final = _Keep.KEEP
 
 
@@ -193,7 +190,7 @@ class SupabaseWriter:
             if sub.outcome == "permanent":
                 rejected.update(sub.rejected)
                 first = first or sub
-        if first is None:  # the whole batch failed, yet both halves went in: nothing to isolate
+        if first is None:
             return OK
         return UploadResult("permanent", "data", first.status, first.code, first.message, rejected)
 
@@ -258,7 +255,7 @@ class Uploader:
         return self._failures > 0
 
     def _backoff(self) -> float:
-        exponent = min(self._failures - 1, 16)  # 2**16 s is already past the cap; avoids overflow
+        exponent = min(self._failures - 1, 16)
         base = min(BACKOFF_MAX_S, BACKOFF_MIN_S * 2**exponent)
         return max(BACKOFF_MIN_S, base * (0.5 + 0.5 * self._rng()))
 

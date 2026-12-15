@@ -1,5 +1,3 @@
--- Chat with the plant (docs/PLAN.md §5.6, §5.7): one conversation per plant, written only by the `chat` Edge
--- Function through the service role, so clients cannot forge 'plant' messages.
 
 create table public.chat_messages (
   id bigint generated always as identity primary key,
@@ -27,11 +25,6 @@ create policy chat_read on public.chat_messages for select to authenticated
 
 alter publication supabase_realtime add table public.chat_messages;
 
--- ---------------------------------------------------------------------------------------------------------------
--- chat_admit: the plant row lock makes concurrent calls for one plant queue, so a count-then-insert cannot let two
--- requests through at 199/200 (D17). Errors: P0002 plant not found / not owned, P0429 over quota with
--- DETAIL = seconds until a slot frees up, 22023 bad content.
--- ---------------------------------------------------------------------------------------------------------------
 create function public.chat_admit(p_owner_id uuid, p_plant_id uuid, p_content text)
   returns public.chat_messages
   language plpgsql security definer set search_path = '' as $$
@@ -48,10 +41,8 @@ begin
   if not found then
     raise exception 'plant_not_found' using errcode = 'P0002';
   end if;
-  -- read after the lock wait, so rows admitted by the session we queued behind are in the past
   v_now := clock_timestamp();
 
-  -- the oldest message that still has to age out: the 10th / 200th newest in its window
   select greatest(
            coalesce((select extract(epoch from m.created_at + interval '5 minutes' - v_now)
                      from public.chat_messages m

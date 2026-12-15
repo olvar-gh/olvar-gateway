@@ -14,7 +14,6 @@ from support import MQTT_PASSWORD, device_row, published, stored, wait_for
 pytestmark = pytest.mark.e2e
 
 OUTAGE_S = float(os.environ.get("E2E_OUTAGE_S", "120"))
-# After an outage the uploader may be asleep for one more backoff (up to 5 min, with jitter).
 RECOVERY_S = 330.0
 SEED_DEVICE = "olvar-a1b2c3"
 
@@ -38,9 +37,21 @@ def test_happy_path_stores_every_reading_once(gateway, fake_device, rest):
     gateway.start()
     device = fake_device("olvar-e2e-happy")
     proc = device.start(
-        "--count", "16", "--interval", "0.2", "--speed", "3600",
-        "--reboot-every", "7", "--null-every", "3", "--dup-every", "4", "--garbage-every", "5",
-    )  # fmt: skip
+        "--count",
+        "16",
+        "--interval",
+        "0.2",
+        "--speed",
+        "3600",
+        "--reboot-every",
+        "7",
+        "--null-every",
+        "3",
+        "--dup-every",
+        "4",
+        "--garbage-every",
+        "5",
+    )
     assert proc.proc.wait(60) == 0, proc.output()
     sent = published(proc)
     assert len(sent) == 16
@@ -137,10 +148,8 @@ def test_spoofed_device_id_is_rejected(gateway, fake_device, broker, rest):
             b'{"device_id":"olvar-e2e-victim","boot_id":"5b00f5b0","seq":0,"uptime_ms":1,'
             b'"temperature_c":20,"humidity_pct":50,"lux":10,"soil_raw":2000,"fw":"x"}'
         )
-        # The ACL lets a device write only its own topics; the broker drops this one.
         spoof.publish("olvar/v1/olvar-e2e-victim/telemetry", payload, qos=1).wait_for_publish(5)
         spoof.publish("olvar/v1/olvar-e2e-victim/status", b"offline", qos=1).wait_for_publish(5)
-        # Own topic, someone else's id in the payload: the gateway rejects the mismatch.
         spoof.publish("olvar/v1/olvar-e2e-spoof/telemetry", payload, qos=1).wait_for_publish(5)
     finally:
         spoof.disconnect()

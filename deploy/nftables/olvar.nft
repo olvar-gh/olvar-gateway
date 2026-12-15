@@ -1,5 +1,3 @@
-# Installed as /etc/nftables.d/olvar.nft; install.sh replaces @LAN4@ with the Pi's LAN subnet.
-# Mosquitto runs without TLS, so the broker must only be reachable from the home network.
 table inet olvar
 delete table inet olvar
 

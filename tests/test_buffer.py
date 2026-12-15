@@ -64,6 +64,47 @@ def outbox(tmp_path, fake):
     box.close()
 
 
+@pytest.mark.parametrize("table", ["outbox", "dead_letter"])
+def test_stored_schema_has_original_columns_and_no_comments(outbox, table):
+    expected = [
+        (0, "id", "INTEGER", 0, None, 1),
+        (1, "device_id", "TEXT", 1, None, 0),
+        (2, "boot_id", "TEXT", 1, None, 0),
+        (3, "seq", "INTEGER", 1, None, 0),
+        (4, "uptime_ms", "INTEGER", 1, None, 0),
+        (5, "recorded_at_us", "INTEGER", 0, None, 0),
+        (6, "temperature_c", "REAL", 0, None, 0),
+        (7, "humidity_pct", "REAL", 0, None, 0),
+        (8, "lux", "REAL", 0, None, 0),
+        (9, "soil_raw", "INTEGER", 0, None, 0),
+        (10, "rssi_dbm", "INTEGER", 0, None, 0),
+        (11, "clock_source", "TEXT", 1, None, 0),
+        (12, "mono_ns", "INTEGER", 1, None, 0),
+        (13, "pi_boot_id", "TEXT", 1, None, 0),
+        (14, "wall_us", "INTEGER", 0, None, 0),
+        (15, "enqueued_at_us", "INTEGER", 1, None, 0),
+        (16, "attempts", "INTEGER", 1, "0", 0),
+        (17, "last_error", "TEXT", 0, None, 0),
+        (18, "last_error_at_us", "INTEGER", 0, None, 0),
+    ]
+    if table == "dead_letter":
+        expected.extend(
+            [
+                (19, "reason", "TEXT", 1, None, 0),
+                (20, "dead_at_us", "INTEGER", 1, None, 0),
+            ]
+        )
+        columns = outbox._db.execute("PRAGMA table_info(dead_letter)")
+    else:
+        columns = outbox._db.execute("PRAGMA table_info(outbox)")
+    assert columns.fetchall() == expected
+    (sql,) = outbox._db.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone()
+    assert "--" not in sql
+    assert "/*" not in sql
+
+
 def test_put_and_ready_round_trip(outbox):
     r = row(seq=1, rssi_dbm=None, soil_raw=None)
     assert outbox.put(r, stamp())
@@ -129,11 +170,11 @@ def test_unsynced_rows_are_held_then_backfilled(outbox, clock, fake, tmp_path):
     assert not held.synced
     assert outbox.put(row(seq=1, recorded_at=None), held)
     assert outbox.ready(10) == []
-    assert outbox.resolve_unsynced(clock) == 0  # still unsynced: keep holding
+    assert outbox.resolve_unsynced(clock) == 0
     assert outbox.depth() == 1
 
     fake.mono += 120 * 10**9
-    fake.wall = datetime(2026, 11, 18, 9, 0, tzinfo=UTC)  # NTP fixed the wall clock
+    fake.wall = datetime(2026, 11, 18, 9, 0, tzinfo=UTC)
     (tmp_path / "synchronized").touch()
     assert outbox.resolve_unsynced(clock) == 1
     [(_, got)] = outbox.ready(10)
@@ -144,7 +185,7 @@ def test_unsynced_rows_are_held_then_backfilled(outbox, clock, fake, tmp_path):
 def test_earlier_boot_rows_released_as_unsynced(outbox, clock):
     best_effort = T0 - timedelta(days=1)
     outbox.put(row(seq=1, recorded_at=None), stamp(boot="boot-old", wall=best_effort, synced=False))
-    assert outbox.resolve_unsynced(clock) == 1  # even before this boot syncs
+    assert outbox.resolve_unsynced(clock) == 1
     [(_, got)] = outbox.ready(10)
     assert got.clock_source == "unsynced"
     assert got.recorded_at == best_effort

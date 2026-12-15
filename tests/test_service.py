@@ -236,7 +236,6 @@ def test_telemetry_reaches_readings_and_device(make_service, server):
     assert readings[0]["recorded_at"] == T0.isoformat()
     assert readings[0]["clock_source"] == "ntp"
     [device] = server.bodies("/rest/v1/devices")
-    # No climate_sensor key in the message (older firmware): the column is cleared.
     assert device == {
         "id": DEVICE,
         "fw": "0.1.0",
@@ -420,7 +419,7 @@ def test_climate_sensor_reaches_device(make_service, server, value, stored):
 def test_latest_climate_sensor_wins_when_coalescing(make_service, server):
     service = make_service()
     service.handle_message(TOPIC, telemetry(1, climate_sensor="sht31"))
-    service.handle_message(TOPIC, telemetry(2))  # sensor lost: the next message omits the key
+    service.handle_message(TOPIC, telemetry(2))
     service._flush_devices()
     [device] = server.bodies("/rest/v1/devices")
     assert device["climate_sensor"] is None
@@ -432,7 +431,6 @@ def test_latest_climate_sensor_wins_when_coalescing(make_service, server):
 
 
 def test_missing_column_is_retried_and_logged_once(make_service, server, fake_time, caplog):
-    # The Pi was updated before the migration that adds devices.climate_sensor was pushed.
     service = make_service()
     server.status = 400
     server.error_body = {
@@ -669,8 +667,6 @@ def test_mqtt_delivers_live_telemetry_and_retained_status(broker):
 
 @needs_mosquitto
 def test_telemetry_queued_while_gateway_was_down_is_not_replayed(broker):
-    # An earlier gateway left a persistent session behind (the pre-fix behaviour); the broker
-    # queues QoS 1 telemetry for it while the service is down.
     old = mqtt.Client(CallbackAPIVersion.VERSION2, client_id=CLIENT_ID, protocol=mqtt.MQTTv5)
     props = Properties(PacketTypes.CONNECT)
     props.SessionExpiryInterval = 86_400

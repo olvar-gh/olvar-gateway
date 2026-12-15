@@ -1,14 +1,102 @@
-# olvar-gateway: Project plan (v1, final contract)
+# olvar-gateway project plan
 
 Scope of this repo:
 - the Raspberry Pi gateway service (MQTT → validate → durable buffer → Supabase);
 - the Mosquitto broker configuration;
 - the Pi deployment;
-- everything that lives in Supabase: schema, migrations, RLS, cron jobs, the derived plant status, the `chat` Edge
-  Function, and the generated TypeScript types.
+- Supabase schema, migrations, RLS, cron jobs, status and mood, Edge Functions and generated TypeScript types.
 
-Firmware and dashboard have their own plans. §4 records the final cross-repo contract, fixed on 2026-11-16.
-Where this plan differed from that contract, the contract wins.
+The [Agent space contract](../contracts/agent.v1.md) and [generated types](../supabase/types/database.types.ts)
+define the current dashboard interface. The original v1 plan below records the telemetry design, initial schema
+and delivery decisions. For v0.2.0 the following section supersedes the original app scope and chat design.
+See [DEPLOY.md](DEPLOY.md) for the current installation sequence.
+
+## Agent space in v0.2.0
+
+The plant speaks under `plants.nickname`. One conversation replaces the Home, Sensors, Timeline and Chat tabs.
+The ESP32 still reports once a minute. Device setup stays in the firmware and gateway. A dashboard owner
+can review readings, log care and change preferences without handling a service key.
+
+### Schema and ownership
+
+- `20261214000100_agent_core.sql` adds `kind`, `payload`, `trigger` and `dedupe_key` to `chat_messages`.
+  Old messages remain text with their original IDs and reply links. Plant replies get trigger `reply`.
+  New plant messages can start a conversation and event rows record care. `mark_chat_read` only advances
+  `plants.chat_last_read_id`, so a second client cannot move it backward.
+- Owner RLS follows `plants.owner_id` for `care_events`, `reminders`, `insights` and `agent_settings`. The
+  migration creates settings for existing plants and a trigger covers new ones. `push_subscriptions` belongs
+  directly to the owner. The service keeps scheduling state and request records private.
+- `chat` and `care-log` verify the owner's JWT and plant access. The chat request and `{reply}` envelope
+  stay compatible, including the atomic `chat_admit` limits. Replies can offer up to two suggestions to
+  send a message or open a panel. Prompts include mood and care context. Claude writes text only. Missing
+  credentials or provider failures yield deterministic text and an error code on the plant row.
+
+### Mood and care
+
+`20261214000200_agent_mood_care.sql` keeps the decisions in Postgres so clients agree. The security-invoker
+view `plant_mood_v` returns one visible plant per row with first-person text, the start of the mood and the
+reading timestamp. It checks `no_data`, `offline`, `thirsty`, `too_cold`, `too_warm`, `needs_light`, then
+`uneasy` for other out-of-range readings. Otherwise the plant is `resting` during quiet hours or `thriving`.
+
+`care-log` accepts one to five distinct actions or sets a reminder for a care card. A log records one event
+per kind, one conversation event, a `care_logged` message for a card response and a plant thank-you. It
+cancels matching reminders. Reuse the same idempotency key on retries. A new reminder replaces the pending
+one for that kind. Retrying a reminder with the same key within seven days returns the original row with its
+current status.
+
+`care_overview` returns a seven-day strip, last event, next watering estimate, upcoming care, 30-day counts
+and a streak ending today. A continuous thirsty, cold, warm or low-light episode breaks each local day
+that overlaps the period from hour 12 until the episode ends. A log alone cannot repair a broken day.
+Nightly retention saves completed plant-local days once. Before calibration, timezone, threshold, profile,
+preset or device link changes, the database saves any pending completed days with the old settings and sensor.
+This includes a plant's first device link. Saved days are deleted only together with their plant.
+Before inserting a reading received after its plant-local day ended, the database saves pending days
+without that reading. Updating or deleting stored readings of an earlier local date, truncating readings
+and moving `plants.created_at` save pending days first as well. A timezone shift that repeats a saved date
+keeps its original flags and streak contribution. A finished plant-local day is evaluated as of its own end: only readings recorded before its local midnight count, and its last reading holds until that midnight when it is within 180 seconds of it, otherwise for one minute. The time of the request, readings recorded after that midnight and the sensor's online or offline status do not change a finished day; the offline cutoff applies only to today and the live mood. Preview and sealing evaluate an unsaved
+finished day through the same function, `agent_private.care_day`, so they agree in any order. The unfinished
+day uses the real clock, only the current sensor and settings, with no merging on replacement. See contract
+§6.2 for the midnight and reconnect examples.
+
+The owner's preview runs under row level security and saving does not, so `owner_id` on plants and devices is
+an input too: changing it saves pending days first. The upgrade to `20261214001200_agent_care_day_backlog_and_owner.sql` saves every
+finished, unsaved day of every plant through `agent_cron.save_care_day_backlog()`, which takes `727001` and
+`727002` in that order and sets a 30 minute statement timeout for that migration only. The service role may
+run `apply_retention()` to do the same after a long pause of the nightly job (RUNBOOK).
+
+Retention takes advisory lock `727001`, locks the readings table, then takes `727002` to save care days.
+Settings changes, creation date changes, calibration, sensor unlinks, owner changes of a plant or a sensor and
+plant deletes take both advisory locks in that order before locking rows. This also covers plant deletes caused by account removal. A device
+insert that names a plant takes both locks in the same order in its row trigger, before the row exists. The
+gateway's status upsert never names a plant, so it takes no care lock and seals nothing. A late insert,
+update or delete of readings already holds a write lock on the readings table, so its trigger takes only
+`727002`. Waiting for `727001` there could deadlock with retention.
+
+### Proactive messages and push
+
+`20261214000300_agent_cron.sql` schedules `olvar-agent-tick` every five minutes. The dispatcher uses Vault
+and pg_net to call `agent-tick` with a shared secret. A per-plant lease avoids overlapping work. Unique
+message keys prevent duplicate sends for the same trigger and period. Only newly inserted messages reach
+the push hook. All schedules use `plants.timezone`.
+
+- The first eligible tick welcomes a plant with no messages. Mood changes can prompt care, including a
+  watering card when thirsty. An offline alert waits 30 minutes.
+- Default check-ins are at 07:30 and 21:00. `three_daily` adds 12:30 and `changes_only` skips check-ins.
+  During quiet hours (default 22:00 to 07:00) proactive messages stop. Due reminders wait and held needs
+  go into one summary when quiet hours end. A morning summary replaces the morning check-in.
+- On Sunday from 19:00 local time, at least three days of readings allow a weekly insight. The server
+  computes the finding from readings and care history.
+- APNs token authentication and encrypted Web Push with VAPID are independent. `notify_care`,
+  `notify_morning` and `notify_weekly_insight` filter delivery to active owner subscriptions. Replies and
+  care thank-yous stay in chat. Missing keys skip a channel, and delivery failures leave the message intact.
+  Email summaries are unavailable.
+
+Run pgTAP for backfill, RLS, mood, streak and scheduler behavior, then
+`deno test --allow-net=127.0.0.1 supabase/functions` for all handlers and shared modules with stubbed
+providers. CI compares fresh generated types with the committed file. Deploy migrations first, then
+functions and secrets, verify the tick, then ship the dashboard web export and iOS build.
+
+## Original v1 plan
 
 Research date: 2026-11-16. Numbers in brackets like [3] point to the sources list in §2.11.
 
@@ -198,10 +286,10 @@ Sources are university extension services. 1 fc = 10.764 lux.
 
 | Variable | Evidence | Thresholds used by `plant_status_v` |
 |---|---|---|
-| Temperature | Days 68–85 °F (20–29.4 °C) and nights about 10 °F cooler; avoid < 60 °F (15.6 °C) [45][46]. 40–60 °F slows growth, and long periods < 40 °F cause damage [46]. Some cultivars show chilling injury from 45 °F (7.2 °C), and growth is delayed after 5 days at 52 °F (11.1 °C). Keep ≤ 90 °F (32.2 °C) [47]. Preferred 75–85 °F, with growth reduced at ≤ 50 °F [48]. | critical_low < 10 °C · low < 16 °C · ok 18–29 °C · high > 30 °C · critical_high > 32 °C. Uses the median of the last 30 min |
-| Humidity | Low humidity causes brown leaf tips [46][49]. Indoor RH < 20% is low, 40–50% medium, > 50% high [50]. Tropical houseplants prefer > 50% [51]. 40–60% is best and hard to reach indoors [52]. | critical_low < 25% · low < 40% · ok 40–70% · high > 85% sustained for 12 h (low confidence) |
-| Light | Bright indirect light, no direct sun [45][48]. Low-light plants need at least 25 fc (≈ 270 lx); 75–200 fc (≈ 800–2,150 lx) is preferred [50][51]. Medium light (250–1,000 fc) is needed **to flower** [53]. More than 1,000 fc (≈ 10.8 klx) means direct indoor sun [54]. Leaves burn above 2,500 fc (≈ 27 klx) [47]. | Uses the **daytime mean** (08:00–18:00 in `plants.timezone`, last 24 h): critical_low < 270 lx · low < 800 lx · ok 800–5,400 lx. Uses the max 10-min median: high > 10,800 lx · critical_high > 27,000 lx |
-| Soil moisture | "Keep moist, not soggy; let it dry slightly between waterings." Overwatering causes root rot; too dry causes wilting [45][48][49]. Capacitive readings are relative and vary by unit and soil, so each probe needs its own calibration [55][56][57]. | Applied to calibrated `soil_pct`: critical_low < 20 · low < 35 · ok 35–85 · high > 90 for 48 h. These are heuristics, editable through `plants.threshold_overrides`. Status is `unknown` until the device is calibrated |
+| Temperature | Days 68–85 °F (20–29.4 °C) and nights about 10 °F cooler; avoid < 60 °F (15.6 °C) [45][46]. 40–60 °F slows growth, and long periods < 40 °F cause damage [46]. Some cultivars show chilling injury from 45 °F (7.2 °C), and growth is delayed after 5 days at 52 °F (11.1 °C). Keep ≤ 90 °F (32.2 °C) [47]. Preferred 75–85 °F, with growth reduced at ≤ 50 °F [48]. | critical_low < 10 °C, low < 16 °C, ok 18–29 °C, high > 30 °C, critical_high > 32 °C. Uses the median of the last 30 min |
+| Humidity | Low humidity causes brown leaf tips [46][49]. Indoor RH < 20% is low, 40–50% medium, > 50% high [50]. Tropical houseplants prefer > 50% [51]. 40–60% is best and hard to reach indoors [52]. | critical_low < 25%, low < 40%, ok 40–70%, high > 85% sustained for 12 h (low confidence) |
+| Light | Bright indirect light, no direct sun [45][48]. Low-light plants need at least 25 fc (≈ 270 lx); 75–200 fc (≈ 800–2,150 lx) is preferred [50][51]. Medium light (250–1,000 fc) is needed **to flower** [53]. More than 1,000 fc (≈ 10.8 klx) means direct indoor sun [54]. Leaves burn above 2,500 fc (≈ 27 klx) [47]. | Uses the **daytime mean** (08:00–18:00 in `plants.timezone`, last 24 h): critical_low < 270 lx, low < 800 lx, ok 800–5,400 lx. Uses the max 10-min median: high > 10,800 lx, critical_high > 27,000 lx |
+| Soil moisture | "Keep moist, not soggy; let it dry slightly between waterings." Overwatering causes root rot; too dry causes wilting [45][48][49]. Capacitive readings are relative and vary by unit and soil, so each probe needs its own calibration [55][56][57]. | Applied to calibrated `soil_pct`: critical_low < 20, low < 35, ok 35–85, high > 90 for 48 h. These are heuristics, editable through `plants.threshold_overrides`. Status is `unknown` until the device is calibrated |
 
 ### 2.9 Capacitive soil sensor
 - Output voltage **falls as moisture rises** (roughly 2.3–3.0 V dry and 1.0–1.5 V wet). The ESP32 needs 11/12 dB
@@ -408,15 +496,15 @@ pinned copy.
 ### 5.1 Data flow
 ```
 ESP32 ──MQTT QoS1──▶ Mosquitto (Pi :1883, user/pass + ACL)
-                       olvar/v1/<id>/telemetry · /status (retained, LWT)
+                       olvar/v1/<id>/telemetry, /status (retained, LWT)
                          ▼
                  olvar-gateway (Pi, systemd)
    validate → stamp time (if NTP-synced) → SQLite outbox → uploader (batch ≤500, upsert ignore-dup, backoff)
                          ▼  PostgREST, secret key "gateway"
-   Postgres: readings · devices(calibration) · plants · plant_profiles · readings_hourly/daily · chat_messages · gateways
+   Postgres: readings, devices(calibration), plants, plant_profiles, readings_hourly/daily, chat_messages, gateways
      views:  readings_v / readings_hourly_v / readings_daily_v (soil_pct)   plant_status_v (pill)
-     pg_cron: :05 hourly → refresh_rollups (watermark) · 03:30 UTC → apply_retention (catch up, seal, delete raw > 90 d)
-     fns:    device_offline_periods() (Timeline) · chat_admit() (atomic quota)
+     pg_cron: :05 hourly → refresh_rollups (watermark), 03:30 UTC → apply_retention (catch up, seal, delete raw > 90 d)
+     fns:    device_offline_periods() (Timeline), chat_admit() (atomic quota)
                          ▲                                   ▲
    Expo dashboard (publishable key + owner login) ──POST──▶ Edge Fn `chat` ──▶ Anthropic claude-sonnet-5-5
           └── Realtime: readings INSERT (signal), devices UPDATE, chat_messages INSERT
@@ -425,17 +513,17 @@ ESP32 ──MQTT QoS1──▶ Mosquitto (Pi :1883, user/pass + ACL)
 ### 5.2 Repository layout
 ```
 olvar-gateway/
-├── README.md · CHANGELOG.md · LICENSE · docs/{PLAN,DEPLOY,RUNBOOK}.md
-├── pyproject.toml · uv.lock · requirements.txt (uv export, hashed)
-├── contracts/telemetry.v1.schema.json · contracts/examples/{valid-*,invalid-*}.json
+├── README.md, CHANGELOG.md, LICENSE, docs/{PLAN,DEPLOY,RUNBOOK}.md
+├── pyproject.toml, uv.lock, requirements.txt (uv export, hashed)
+├── contracts/telemetry.v1.schema.json, contracts/examples/{valid-*,invalid-*}.json
 ├── src/olvar_gateway/{__main__,config,models,clock,buffer,uploader,mqtt_client,service,log}.py
-├── tests/ (unit) · tests/e2e/
-├── tools/fake_esp32.py · tools/setup_plant.py
+├── tests/ (unit), tests/e2e/
+├── tools/fake_esp32.py, tools/setup_plant.py
 ├── dev/compose.yml                     # mosquitto for local dev, using deploy/mosquitto/*
-├── deploy/mosquitto/{olvar.conf,acl} · deploy/systemd/olvar-gateway.service · deploy/journald/olvar.conf
-│   deploy/gateway.env.example · deploy/install.sh · deploy/update.sh · deploy/test/verify.sh
+├── deploy/mosquitto/{olvar.conf,acl}, deploy/systemd/olvar-gateway.service, deploy/journald/olvar.conf
+│   deploy/gateway.env.example, deploy/install.sh, deploy/update.sh, deploy/test/verify.sh
 ├── supabase/
-│   ├── config.toml · seed.sql            # LOCAL/TEST ONLY: dev owner, plant, device, synthetic readings
+│   ├── config.toml, seed.sql            # LOCAL/TEST ONLY: dev owner, plant, device, synthetic readings
 │   ├── migrations/
 │   │   ├── 20261116000100_core.sql      # profiles, plants, devices, readings, gateways, soil_pct(), readings_v, grants, RLS
 │   │   ├── 20261116000150_profile_spathiphyllum.sql  # reference data: the canonical profile (idempotent upsert)
@@ -444,9 +532,21 @@ olvar-gateway/
 │   │   ├── 20261116000400_chat.sql      # chat_messages, grants, RLS, publication
 │   │   ├── 20261117000100_rollups_late_lag.sql      # correct late_rows_ignored around retention runs
 │   │   ├── 20261120000100_no_em_dashes.sql          # plant_status_v summaries without em dashes
-│   │   └── 20261120000200_device_climate_sensor.sql # devices.climate_sensor
-│   ├── tests/{core,rollups,rollups_late_lag,status,chat,climate_sensor}_test.sql   # pgTAP
-│   ├── functions/chat/{index.ts,context.ts,prompt.ts,anthropic.ts,*_test.ts}
+│   │   ├── 20261120000200_device_climate_sensor.sql # devices.climate_sensor
+│   │   ├── 20261214000100_agent_core.sql
+│   │   ├── 20261214000200_agent_mood_care.sql
+│   │   ├── 20261214000300_agent_cron.sql
+│   │   ├── 20261214000400_agent_fixes.sql
+│   │   ├── 20261214000500_agent_retries_and_timing.sql
+│   │   ├── 20261214000600_agent_care_day_reopening.sql
+│   │   ├── 20261214000700_agent_link_and_reminder_retention.sql
+│   │   ├── 20261214000800_agent_care_day_finality.sql
+│   │   ├── 20261214000900_agent_care_day_plant_removal_and_link_seal.sql
+│   │   ├── 20261214001000_agent_care_day_backfill_and_delete_locks.sql
+│   │   ├── 20261214001100_agent_care_day_own_clock.sql
+│   │   └── 20261214001200_agent_care_day_backlog_and_owner.sql
+│   ├── tests/*_test.sql                 # pgTAP
+│   ├── functions/{chat,care-log,agent-tick,_shared}/
 │   └── types/database.types.ts
 └── .github/workflows/ci.yml
 ```
@@ -943,7 +1043,9 @@ Only these need the real hardware:
 
 ---
 
-## 7. Manual setup steps
+## 7. Original manual setup steps
+
+For v0.2.0 follow [DEPLOY.md](DEPLOY.md), including care-log, agent-tick, Vault and the manual tick.
 
 1. **Supabase project:**
    - Create a Free project and keep "Automatically expose new tables" **off**.

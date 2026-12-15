@@ -1,12 +1,3 @@
--- Reference data, applied in every environment (docs/PLAN.md §5.6, decision D21).
--- Production gets the profile from `supabase db push --remote`, which never runs seed.sql. Idempotent: re-running
--- this migration or adding a later "update profile" migration never duplicates the row.
--- Later threshold changes ship as NEW migrations (never edit an applied one); per-plant tuning uses
--- plants.threshold_overrides.
---
--- Threshold semantics (evaluated by plant_status_v): value < critical_low → critical_low; < low → low;
--- ok_low..ok_high → ok; > high → high; > critical_high → critical_high. Persistence/aggregation windows
--- (30-min median, daytime light mean, 12 h humidity / 48 h soil "high") live in plant_status_v. Evidence: §2.8.
 insert into public.plant_profiles (id, common_name, scientific_name, thresholds, care_notes, sources)
 values (
   'spathiphyllum',

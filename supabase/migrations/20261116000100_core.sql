@@ -1,11 +1,4 @@
--- Core schema (docs/PLAN.md §5.6): plant profiles, plants, devices, readings, gateways, soil_pct(), readings_v,
--- explicit grants (no automatic Data API exposure since the 2026 default-privileges change), RLS, Realtime.
 
--- ---------------------------------------------------------------------------------------------------------------
--- Threshold override validation (used by a CHECK on plants.threshold_overrides).
--- Accepts an object of known metrics → object of known level keys → JSON numbers, in non-decreasing order
--- critical_low ≤ low ≤ ok_low ≤ ok_high ≤ high ≤ critical_high (only the keys present are compared).
--- ---------------------------------------------------------------------------------------------------------------
 create function public.valid_threshold_overrides(o jsonb) returns boolean
   language plpgsql immutable parallel safe set search_path = '' as $$
 declare
@@ -17,7 +10,7 @@ declare
   cur numeric;
 begin
   if o is null then
-    return true;                                    -- nullability is enforced by NOT NULL, not here
+    return true;
   end if;
   if pg_catalog.jsonb_typeof(o) <> 'object' then
     return false;
@@ -49,15 +42,12 @@ begin
   return true;
 end $$;
 
--- ---------------------------------------------------------------------------------------------------------------
--- Tables
--- ---------------------------------------------------------------------------------------------------------------
 create table public.plant_profiles (
-  id text primary key,                          -- 'spathiphyllum'
+  id text primary key,
   common_name text not null,
   scientific_name text not null,
-  thresholds jsonb not null,                    -- {temperature_c:{critical_low,low,ok_low,ok_high,high,critical_high}, humidity_pct:{…}, lux:{…}, soil_pct:{…}}
-  care_notes text not null,                     -- short evidence-based care summary fed to chat (§2.8)
+  thresholds jsonb not null,
+  care_notes text not null,
   sources text[] not null default '{}'
 );
 
@@ -66,22 +56,19 @@ create table public.plants (
   owner_id uuid not null references auth.users(id) on delete cascade,
   profile_id text not null references public.plant_profiles(id),
   nickname text not null default 'Lily' check (char_length(nickname) between 1 and 40),
-  location text check (char_length(location) <= 60),   -- free text, e.g. "Living room window"
-  timezone text not null default 'UTC',         -- IANA; validated by trigger plants_validate_timezone (below)
+  location text check (char_length(location) <= 60),
+  timezone text not null default 'UTC',
   threshold_overrides jsonb not null default '{}'
     check (public.valid_threshold_overrides(threshold_overrides)),
   created_at timestamptz not null default now()
 );
 create index plants_owner_idx on public.plants (owner_id);
 
--- timezone must be a real IANA zone name known to this Postgres (rejects typos like 'Asia/Seol' and POSIX
--- strings like 'UTC+3' that "at time zone" would silently accept). A trigger rather than a CHECK, because
--- pg_timezone_names is not immutable. The dashboard shows error 22023 as "Unknown timezone".
 create function public.validate_plant_timezone() returns trigger
   language plpgsql set search_path = '' as $$
 begin
   if not exists (select 1 from pg_catalog.pg_timezone_names where name = new.timezone) then
-    raise exception 'unknown timezone: %', new.timezone using errcode = '22023';   -- invalid_parameter_value
+    raise exception 'unknown timezone: %', new.timezone using errcode = '22023';
   end if;
   return new;
 end $$;
@@ -91,7 +78,7 @@ create trigger plants_validate_timezone before insert or update of timezone on p
 create table public.devices (
   id text primary key check (id ~ '^[a-z0-9][a-z0-9-]{2,31}$' and id <> 'olvar-gateway'),
   owner_id uuid references auth.users(id) on delete set null,
-  plant_id uuid unique references public.plants(id) on delete set null,   -- v1: one device per plant
+  plant_id uuid unique references public.plants(id) on delete set null,
   fw text,
   status text not null default 'unknown' check (status in ('online', 'offline', 'unknown')),
   status_changed_at timestamptz,
@@ -133,9 +120,6 @@ create table public.gateways (
 );
 create index gateways_owner_idx on public.gateways (owner_id);
 
--- ---------------------------------------------------------------------------------------------------------------
--- soil_pct: one formula, used by every view; higher raw = drier. Null until calibrated; clamped to 0–100.
--- ---------------------------------------------------------------------------------------------------------------
 create function public.soil_pct(raw numeric, dry_raw integer, wet_raw integer) returns real
   language sql immutable parallel safe set search_path = '' as $$
   select case when raw is null or dry_raw is null or wet_raw is null then null
@@ -145,10 +129,6 @@ create view public.readings_v with (security_invoker = true) as
   select r.*, public.soil_pct(r.soil_raw, d.soil_dry_raw, d.soil_wet_raw) as soil_pct
   from public.readings r join public.devices d on d.id = r.device_id;
 
--- ---------------------------------------------------------------------------------------------------------------
--- Grants. Start from nothing, so a project that still has the old default privileges ends up identical to a new
--- one: anon gets nothing, authenticated gets read + the column-level updates the dashboard needs.
--- ---------------------------------------------------------------------------------------------------------------
 revoke all on public.plant_profiles, public.plants, public.devices, public.readings, public.readings_v,
   public.gateways from public, anon, authenticated;
 revoke all on function public.valid_threshold_overrides(jsonb), public.soil_pct(numeric, integer, integer) from public, anon;
@@ -160,12 +140,8 @@ grant select, insert, update, delete on public.plant_profiles, public.plants, pu
 grant select on public.readings_v to service_role;
 grant usage, select on all sequences in schema public to service_role;
 grant execute on function public.soil_pct(numeric, integer, integer) to authenticated, service_role;
--- evaluated by the plants CHECK constraint on writes by these roles
 grant execute on function public.valid_threshold_overrides(jsonb) to authenticated, service_role;
 
--- ---------------------------------------------------------------------------------------------------------------
--- RLS (enabled on every table). No insert/delete policies: only the backend (service_role) creates rows.
--- ---------------------------------------------------------------------------------------------------------------
 alter table public.plant_profiles enable row level security;
 alter table public.plants enable row level security;
 alter table public.devices enable row level security;
@@ -183,5 +159,4 @@ create policy gateways_read on public.gateways for select to authenticated using
 create policy readings_read on public.readings for select to authenticated
   using (device_id in (select d.id from public.devices d where d.owner_id = (select auth.uid())));
 
--- Realtime: readings INSERT (a signal; clients re-read readings_v), devices UPDATE (status, calibration)
 alter publication supabase_realtime add table public.readings, public.devices;

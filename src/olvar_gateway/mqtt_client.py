@@ -37,7 +37,6 @@ RECONNECT_MAX_S: Final = 60
 INTAKE_ATTEMPTS: Final = 3
 INTAKE_RETRY_S: Final = 0.2
 
-# (topic, payload, retained): retained is True for a retained message replayed on subscribe.
 MessageHandler = Callable[[str, bytes, bool], None]
 
 
@@ -97,7 +96,6 @@ class MqttClient:
             self.connected.clear()
 
     def _schedule_reconnect(self) -> None:
-        # paho's loop cannot be restarted from its own thread, and a user disconnect ends it.
         threading.Thread(target=self._reconnect, name="mqtt-reconnect", daemon=True).start()
 
     def _reconnect(self) -> None:
@@ -136,7 +134,6 @@ class MqttClient:
             log.warning("mqtt disconnected: %s; reconnecting", reason_code)
 
     def _on_message(self, client: mqtt.Client, userdata: object, msg: mqtt.MQTTMessage) -> None:
-        # An exception escaping a paho callback stops the network thread, and with it all intake.
         for attempt in range(1, INTAKE_ATTEMPTS + 1):
             try:
                 self._handler(msg.topic, msg.payload, bool(msg.retain))

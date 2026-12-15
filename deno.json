@@ -1,0 +1,20 @@
+{
+  "fmt": {
+    "lineWidth": 120
+  },
+  "imports": {
+    "@std/assert": "jsr:@std/assert@1.0.13"
+  },
+  "nodeModulesDir": "none",
+  "lint": {
+    "plugins": [
+      "./tools/lint/no_comments.ts"
+    ],
+    "rules": {
+      "tags": [],
+      "include": [
+        "olvar/no-comments"
+      ]
+    }
+  }
+}

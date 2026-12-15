@@ -1,4 +1,3 @@
-# Installed as /etc/mosquitto/acl (mosquitto:mosquitto 0600). The MQTT username of a device is its device_id.
 pattern write olvar/v1/%u/telemetry
 pattern write olvar/v1/%u/status
 

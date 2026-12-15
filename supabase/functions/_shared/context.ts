@@ -1,18 +1,5 @@
-import type { ChatTurn } from "./anthropic.ts";
-
-export interface ChatRow {
-  id: number;
-  plant_id: string;
-  role: "user" | "plant";
-  content: string;
-  created_at: string;
-  based_on_reading_at: string | null;
-  reply_to: number | null;
-  model: string | null;
-  tokens_in: number | null;
-  tokens_out: number | null;
-  error: string | null;
-}
+import { ago, intlTimeZone, localDateWindow, localParts, localShort, localTime } from "./time.ts";
+import type { CareEvent, CareOverview, ChatRow, MoodRow } from "./types.ts";
 
 export interface StatusRow {
   overall: string;
@@ -63,87 +50,18 @@ export interface PlantContext {
   latest: Reading | null;
   hourly: SummaryRow[];
   daily: SummaryRow[];
+  mood?: MoodRow | null;
+  care?: CareOverview | null;
+  recentCare?: CareEvent[];
   now: Date;
 }
 
-export const HISTORY_PAIRS = 10;
-
-// Completed pairs strictly before the admitted message, then that message last (D23). Unanswered user rows belong
-// to overlapping or failed requests and are left out, so turns always alternate.
-export function anchoredHistory(rows: ChatRow[], admitted: ChatRow, maxPairs = HISTORY_PAIRS): ChatTurn[] {
-  const replies = new Map<number, ChatRow>();
-  for (const r of rows) if (r.role === "plant" && r.reply_to !== null) replies.set(r.reply_to, r);
-  const pairs = rows
-    .filter((r) => r.role === "user" && r.id < admitted.id && replies.has(r.id))
-    .sort((a, b) => a.id - b.id)
-    .slice(-maxPairs);
-  const turns: ChatTurn[] = [];
-  for (const q of pairs) {
-    turns.push({ role: "user", content: q.content });
-    turns.push({ role: "assistant", content: replies.get(q.id)!.content });
-  }
-  turns.push({ role: "user", content: admitted.content });
-  return turns;
-}
-
-// plants.timezone is validated against pg_timezone_names, which also lists tzdata's posix/ and right/ copies and a
-// few names Intl rejects; map those to something Intl accepts instead of failing after the message was admitted.
-export function intlTimeZone(tz: string): string {
-  const accepts = (z: string) => {
-    try {
-      new Intl.DateTimeFormat("en-US", { timeZone: z });
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  if (accepts(tz)) return tz;
-  const stripped = tz.replace(/^(posix|right)\//, "");
-  if (accepts(stripped)) return stripped;
-  return "UTC";
-}
-
-function localParts(d: Date, timeZone: string) {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: intlTimeZone(timeZone),
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    weekday: "long",
-    hourCycle: "h23",
-  }).formatToParts(d);
-  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
-  return { date: `${get("year")}-${get("month")}-${get("day")}`, time: `${get("hour")}:${get("minute")}`, weekday: get("weekday") };
-}
-
-export function localDate(d: Date, timeZone: string): string {
-  return localParts(d, timeZone).date;
-}
-
-/** Inclusive local-date bounds of the `days` days ending today in `timeZone`. */
-export function localDateWindow(now: Date, timeZone: string, days: number): { from: string; to: string } {
-  const to = localDate(now, timeZone);
-  const from = new Date(Date.parse(`${to}T00:00:00Z`) - (days - 1) * 86_400_000).toISOString().slice(0, 10);
-  return { from, to };
-}
-
-export function localTime(d: Date, timeZone: string): string {
-  const p = localParts(d, timeZone);
-  return `${p.weekday} ${p.date} ${p.time}`;
-}
+export const RECENT_CARE_DAYS = 14;
+export const RECENT_CARE_LIMIT = 10;
 
 function fmt(v: number | null | undefined, unit: string, digits = 1): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return "unknown";
   return `${Number(v.toFixed(digits))}${unit}`;
-}
-
-function ago(from: Date, to: Date): string {
-  const min = Math.max(0, Math.round((to.getTime() - from.getTime()) / 60_000));
-  if (min < 60) return `${min} min ago`;
-  if (min < 48 * 60) return `${Math.round(min / 60)} h ago`;
-  return `${Math.round(min / 1440)} days ago`;
 }
 
 interface Agg {
@@ -186,8 +104,6 @@ function floorHour(t: number): number {
   return Math.floor(t / HOUR_MS) * HOUR_MS;
 }
 
-// Hourly buckets hold a whole hour of readings, so edges sit on bucket starts: the first block starts at the bucket
-// that holds the reading from exactly 24 h ago and the last one runs to `now` (it also holds the current partial hour).
 export function hourlyBlockEdges(now: Date): number[] {
   const t = now.getTime();
   return [4, 3, 2, 1].map((i) => floorHour(t - i * 6 * HOUR_MS));
@@ -197,7 +113,6 @@ export function hourlyWindowStart(now: Date): Date {
   return new Date(hourlyBlockEdges(now)[0]);
 }
 
-// Four blocks of about 6 hours, so the prompt stays small (§2.7).
 export function condenseHourly(rows: SummaryRow[], now: Date, timeZone: string): string[] {
   const edges = [...hourlyBlockEdges(now), now.getTime()];
   const out: string[] = [];
@@ -215,12 +130,61 @@ export function condenseHourly(rows: SummaryRow[], now: Date, timeZone: string):
   return out;
 }
 
+const SOURCE_TEXT: Record<CareEvent["source"], string> = {
+  chat: "logged from the chat",
+  quick_action: "logged with Log care",
+  notification: "logged from a notification",
+};
+
+function careLines(c: PlantContext): string[] {
+  const lines: string[] = [];
+  const care = c.care;
+  if (care) {
+    lines.push(
+      `CARE STREAK: ${care.streak_days} day${care.streak_days === 1 ? "" : "s"}` +
+        (care.streak_since ? `, since ${care.streak_since}` : ""),
+    );
+  }
+  if (c.recentCare) {
+    if (c.recentCare.length === 0) {
+      lines.push(`RECENT CARE: none logged in the last ${RECENT_CARE_DAYS} days`);
+    } else {
+      lines.push(`RECENT CARE (newest first):`);
+      for (const e of c.recentCare.slice(0, RECENT_CARE_LIMIT)) {
+        const at = new Date(e.occurred_at);
+        lines.push(
+          `  ${localTime(at, c.timezone)} ${e.kind} (${ago(at, c.now)}, ${SOURCE_TEXT[e.source]})` +
+            (e.note ? `, note: ${e.note}` : ""),
+        );
+      }
+    }
+  }
+  if (care) {
+    if (care.upcoming.length === 0) {
+      lines.push(`UPCOMING CARE: nothing due. Next watering: ${care.next_water_hint}`);
+    } else {
+      lines.push("UPCOMING CARE:");
+      for (const u of care.upcoming) {
+        lines.push(`  ${u.title}: ${u.hint} (due ${localTime(new Date(u.due_at), c.timezone)})`);
+      }
+    }
+  }
+  return lines;
+}
+
 export function buildContextBlock(c: PlantContext): string {
   const lines: string[] = [];
   lines.push(`LOCAL TIME: ${localTime(c.now, c.timezone)} (${intlTimeZone(c.timezone)})`);
   lines.push(
     `PLANT: ${c.nickname}, ${c.commonName} (${c.scientificName})` + (c.location ? `, location: ${c.location}` : ""),
   );
+
+  const m = c.mood;
+  if (m) {
+    const since = m.since ? `, since ${localTime(new Date(m.since), c.timezone)}` : "";
+    const quiet = m.in_quiet_hours ? ", quiet hours now" : "";
+    lines.push(`MOOD: ${m.headline} (${m.mood}${since}${quiet}). ${m.detail}`);
+  }
 
   const s = c.status;
   if (s) {
@@ -240,7 +204,9 @@ export function buildContextBlock(c: PlantContext): string {
     lines.push(
       `MEASUREMENTS (latest reading ${localTime(new Date(r.recorded_at), c.timezone)}, ` +
         `${ago(new Date(r.recorded_at), c.now)}): temperature ${fmt(r.temperature_c, " °C")}, ` +
-        `humidity ${fmt(r.humidity_pct, " %", 0)}, light ${fmt(r.lux, " lx", 0)}, soil moisture ${fmt(r.soil_pct, " %", 0)}`,
+        `humidity ${fmt(r.humidity_pct, " %", 0)}, light ${fmt(r.lux, " lx", 0)}, soil moisture ${
+          fmt(r.soil_pct, " %", 0)
+        }`,
     );
   } else {
     lines.push("MEASUREMENTS: none yet");
@@ -257,12 +223,51 @@ export function buildContextBlock(c: PlantContext): string {
   if (days.length === 0) lines.push("  no data");
   for (const d of days) lines.push(`  ${d.bucket}: ${summaryLine([d])}`);
 
+  lines.push(...careLines(c));
+
   lines.push(`THRESHOLDS: ${JSON.stringify(c.thresholds)}`);
   lines.push(`CARE NOTES: ${c.careNotes}`);
   return lines.join("\n");
 }
 
-export function fallbackReply(status: StatusRow | null): string {
-  const summary = status?.summary ? ` ${status.summary}.` : "";
-  return `I can't find my words right now. Please try again in a moment.${summary}`.slice(0, 2000);
+export const CONTEXT_LINE_MAX_CHARS = 200;
+
+function clip(text: string, max = CONTEXT_LINE_MAX_CHARS): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 3)}...` : flat;
+}
+
+export function isContextRow(r: ChatRow): boolean {
+  return r.role === "event" || r.kind === "care_logged" || (r.role === "plant" && r.trigger !== "reply" &&
+    r.reply_to === null);
+}
+
+export function contextLine(r: ChatRow, timeZone: string): string | null {
+  if (!isContextRow(r)) return null;
+  const occurredAt = r.role === "event" || r.kind === "care_logged" ? r.payload?.occurred_at : null;
+  const instant = typeof occurredAt === "string" ? Date.parse(occurredAt) : NaN;
+  const at = localShort(new Date(Number.isFinite(instant) ? instant : r.created_at), timeZone);
+  if (r.role === "event") {
+    return `[event ${at}] ${clip(r.content.replace(/, \d{2}:\d{2}$/, ""))}`;
+  }
+  if (r.kind === "care_logged") return `[care_logged ${at}] ${clip(r.content)}`;
+  const title = r.kind === "care_prompt" && typeof r.payload?.title === "string" ? ` (card: ${r.payload.title})` : "";
+  return `[you, ${r.trigger ?? "message"} ${at}] ${clip(r.content)}${title}`;
+}
+
+export function contextLines(rows: ChatRow[], timeZone: string, max = 12): string[] {
+  return rows
+    .filter(isContextRow)
+    .sort((a, b) => a.id - b.id)
+    .slice(-max)
+    .map((r) => contextLine(r, timeZone)!);
+}
+
+export function contextLinesBlock(lines: string[]): string {
+  if (lines.length === 0) return "";
+  return [
+    "RECENT CHAT EVENTS (oldest first; your own proactive messages, care the person logged, and system rows; they " +
+    "are context, not something the person just said):",
+    ...lines.map((l) => `  ${l}`),
+  ].join("\n");
 }

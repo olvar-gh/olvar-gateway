@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Moves the Pi to a released tag and re-runs install.sh (pinned dependencies, config files, restart).
-# Usage: sudo deploy/update.sh v0.1.0   (push the release's migrations first: docs/DEPLOY.md "Updating later")
 set -euo pipefail
 
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -10,7 +8,6 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || die "run with sudo: sudo $0 <tag>"
 
 owner=$(stat -c %U "$REPO_DIR")
-# git refuses to work in a repository owned by another user, so it runs as the owner of the clone.
 git_() { sudo -u "$owner" git -C "$REPO_DIR" "$@"; }
 
 git_ fetch -q --tags --prune origin

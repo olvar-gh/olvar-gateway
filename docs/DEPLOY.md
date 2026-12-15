@@ -6,13 +6,16 @@ exactly. Text in `<angle brackets>` is a value you replace, without the brackets
 - **Part A** runs on your own computer (Mac, Linux or Windows with WSL). It sets up the hosted Supabase project.
 - **Part B** runs on the Raspberry Pi 3B, over SSH. The Pi only runs the gateway and the MQTT broker: no desktop,
   no kiosk, no Docker.
+- **Part C** verifies the agent on your computer before you publish the dashboard.
 
+For an existing project, start at [Updating later](#updating-later). Keep the current database, owner and plant.
 Daily operations (logs, updates, passwords, replacing a device) are in [RUNBOOK.md](RUNBOOK.md).
 
 ## What you need
 
 - A Supabase account and an organization to create the project in.
-- An Anthropic Console account with some prepaid credit (console.anthropic.com). The chat uses Claude Sonnet 5.5.
+- Optional providers for Agent space. Claude uses a funded Anthropic account, iOS push uses an Apple Developer
+  account and Web Push key generation uses Node.js with npm. The backend runs without these providers.
 - A Raspberry Pi 3B, a good microSD card (16 GB or more, A1/A2 class), the official 5 V 2.5 A power supply.
 - The ESP32 plant sensor, flashed with the Olvar firmware, and a USB cable to read its serial log.
 - On your computer: `git`, and a terminal.
@@ -26,9 +29,10 @@ Write these down somewhere safe as you go (a password manager is ideal). None of
 | Project URL `https://<project-ref>.supabase.co` | Step A2 |
 | Secret key `gateway` (`sb_secret_…`) | Step A3 |
 | Owner email and password (your dashboard login) | Step A7 |
-| Anthropic API key (`sk-ant-…`) | Step A6 |
+| Agent tick secret | Step A6, also used in Vault |
+| Anthropic API key and push keys (optional) | Step A6 |
 | MQTT password for `olvar-gateway` | Step B5 |
-| MQTT password for the ESP32 | Step B7 |
+| MQTT password for the ESP32 | Step B9 |
 
 ---
 
@@ -79,7 +83,7 @@ dashboard app, a chat message or git.
 ```sh
 git clone https://github.com/olvar-gh/olvar-gateway.git
 cd olvar-gateway
-git -c advice.detachedHead=false checkout v0.1.0     # the newest release tag; see CHANGELOG.md
+git -c advice.detachedHead=false checkout v0.2.0     # the newest release tag; see CHANGELOG.md
 supabase login
 ```
 
@@ -108,7 +112,7 @@ supabase db push --remote --dry-run
 ```
 
 You should see every file in `supabase/migrations`, from `20261116000100_core.sql` to the newest one
-(`20261120000200_device_climate_sensor.sql` in v0.1.0). Now apply them:
+(`20261214001200_agent_care_day_backlog_and_owner.sql` in v0.2.0). Now apply them:
 
 ```sh
 supabase db push --remote
@@ -123,33 +127,82 @@ supabase migration list --remote
 `db push` never runs `supabase/seed.sql`, so no test users or fake readings reach your project. The peace lily
 profile is created by a migration, so it is there now.
 
-### A6. Give the chat function its Anthropic key, then deploy it
+### A6. Deploy the functions and configure the agent
 
-1. On https://console.anthropic.com, open **Settings → API keys → Create key**, name it `olvar`, copy it.
-2. In the terminal, still inside `olvar-gateway`, run these lines one by one. The first one waits for you to paste
-   the key; nothing is shown while you paste, which keeps it out of your shell history.
-
-```sh
-printf 'Anthropic API key: '; read -rs ANTHROPIC_API_KEY; echo
-supabase secrets set ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"
-unset ANTHROPIC_API_KEY
-supabase secrets list
-```
-
-Answer `y` to the confirmation. `secrets list` shows `ANTHROPIC_API_KEY` with a hash, never the key itself.
-
-If the list also shows `DEEPSEEK_API_KEY`, this project ran the older DeepSeek chat. **Leave that secret in place
-for now:** the running function still uses it until the deploy below succeeds and a real Claude reply has been
-checked. Follow "Move the chat from DeepSeek to Claude" in [RUNBOOK.md](RUNBOOK.md) instead of the rest of this step.
-
-Deploy the function (`--use-api` bundles it on Supabase's servers, so Docker is not needed):
+Run these from the linked v0.2.0 checkout after A5. Keep `supabase/config.toml` in place. Only `agent-tick`
+uses `verify_jwt = false`. It authenticates the scheduler with `x-agent-tick-secret` and returns 401 until
+configured. Both owner endpoints require a signed-in user's JWT and check access to the plant.
 
 ```sh
 supabase functions deploy chat --use-api
+supabase functions deploy care-log --use-api
+supabase functions deploy agent-tick --use-api
 supabase functions list
 ```
 
-Answer `y`. The list shows `chat` as `ACTIVE`. Leave JWT verification on: only the signed-in owner may call it.
+Confirm that all three functions are `ACTIVE`. Before adding the Vault entries, pause the new schedule in
+the project's **SQL Editor**. The migration creates the job, which makes no requests while either entry is
+missing. Pausing lets you check the first request yourself.
+
+```sql
+select cron.alter_job(jobid, active := false)
+from cron.job where jobname = 'olvar-agent-tick';
+```
+
+#### Set Edge Function secrets
+
+Use the project's [Edge Function Secrets](https://supabase.com/docs/guides/functions/secrets) page.
+Enter each name and value, then save. Keep existing working keys on upgrade. Store private values in your
+password manager. Never upload the Pi's `.env`, paste keys into saved SQL or set `AGENT_TICK_ALLOW_NOW`
+on a hosted project.
+
+1. **Scheduler.** Generate 32 random bytes as hex with `openssl rand -hex 32` in a private terminal.
+   Save the result as `AGENT_TICK_SECRET`. You will use the same value in Vault.
+2. **Claude (optional).** In the [Anthropic Console](https://console.anthropic.com), create an API key
+   for Olvar and save it as `ANTHROPIC_API_KEY`. Leave `ANTHROPIC_MODEL` unset for the default
+   `claude-sonnet-5-5`. Without a key, or if a call fails, the functions save fallback text.
+3. **APNs (optional).** Enable Push Notifications for the dashboard's App ID. In Apple Developer,
+   open **Certificates, Identifiers & Profiles → Keys → +**. Name the key, enable Apple Push Notification
+   service, choose **Configure**, select the environment and scope, and include the dashboard bundle ID
+   for a topic-specific key. Confirm and download the `.p8` once. Keep it safe. See
+   [Apple's key instructions](https://developer.apple.com/help/account/keys/create-a-private-key/).
+   Set all five values together.
+
+   | Secret | Value |
+   |---|---|
+   | `APNS_KEY_ID` | Key ID from the new key |
+   | `APNS_TEAM_ID` | Team ID from Apple Developer membership details |
+   | `APNS_PRIVATE_KEY` | Entire PEM from the `.p8`, including both boundary lines. Literal `\n` between lines also works |
+   | `APNS_TOPIC` | Signed app bundle ID, default `app.olvar.dashboard` |
+   | `APNS_ENV` | `sandbox` for development tokens or `production` for distribution tokens. Match the key and app entitlement |
+
+4. **Web Push (optional).** Run the [web-push CLI](https://github.com/web-push-libs/web-push#command-line)
+   once per environment in a private terminal. Keep the pair across deploys.
+
+   ```sh
+   npx web-push generate-vapid-keys --json
+   ```
+
+   Copy `publicKey` into `VAPID_PUBLIC_KEY` and `privateKey` into `VAPID_PRIVATE_KEY` as returned (base64url).
+   Set `VAPID_SUBJECT` to a monitored `mailto:` address or an HTTPS contact URL. Only the public key goes into
+   the dashboard as `EXPO_PUBLIC_VAPID_PUBLIC_KEY`.
+
+Run `supabase secrets list` to check the names. Supabase supplies its own project URL and API keys.
+If a push channel lacks credentials, the tick skips that channel and keeps the message in chat.
+
+#### Configure the two Vault entries
+
+In the same project's **Vault**, add the following named secrets. If a name already exists, verify or update
+that entry in place. [Supabase Vault](https://supabase.com/docs/guides/database/vault) stores these separately
+from Edge Function secrets.
+
+| Vault name | Value |
+|---|---|
+| `olvar_agent_tick_url` | `https://<project-ref>.supabase.co/functions/v1/agent-tick` using the project ref from A2 |
+| `olvar_agent_tick_secret` | Exact value of `AGENT_TICK_SECRET`, without quotes or a newline |
+
+Check the URL carefully before sending the shared secret. Leave the job paused until Part C. On a new install
+continue with A7 and Part B so the first tick has a plant to process. On upgrade go straight to Part C.
 
 ### A7. Create the owner account and close sign-ups
 
@@ -204,13 +257,13 @@ In your router's settings, give the Pi a **DHCP reservation** (a fixed IP addres
 
 ### B3. Download the gateway
 
-On the Pi, clone the repo and switch to the newest release tag (v0.1.0 is the first one), so the Pi runs exactly
+On the Pi, clone the repo and switch to the release tag (v0.2.0), so the Pi runs exactly
 the code that matches the migrations you pushed in A5:
 
 ```sh
 sudo apt install -y git
 git clone https://github.com/olvar-gh/olvar-gateway.git ~/olvar-gateway
-git -C ~/olvar-gateway -c advice.detachedHead=false checkout v0.1.0
+git -C ~/olvar-gateway -c advice.detachedHead=false checkout v0.2.0
 ```
 
 Use the same tag as on your computer in A4.
@@ -356,17 +409,62 @@ sudo -u olvar /opt/olvar-gateway/venv/bin/python -m olvar_gateway status
 shows new rows, **devices** shows your device as `online`, and **gateways** shows `olvar-gw` with your user id in
 `owner_id` and a `last_seen_at` from the last five minutes.
 
-Last step: calibrate the soil probe in the app's **Soil calibration** screen (dry value when the plant needs water,
-wet value after a full watering has drained).
+Continue on your computer with Part C.
+
+---
+
+## Part C. Verify the agent and release the dashboard
+
+### C1. Run one manual tick
+
+A tick processes **all eligible plants** and can write real messages, call Claude and send notifications. In the
+project's **SQL Editor**, as the job owner, run the same dispatcher as cron. This checks both Vault entries
+and the HTTP authentication path without putting credentials in the query.
+
+```sql
+select agent_cron.agent_tick_dispatch() as request_id;
+```
+
+A null ID means a Vault value is missing or empty. Otherwise copy the numeric ID. Run the next query
+**separately** so the dispatch commits and pg_net can start the POST. If there is no row yet, repeat the
+response query for the same ID. The request timeout is 120 seconds.
+
+```sql
+select status_code, timed_out, error_msg, content
+from net._http_response where id = <request-id>;
+```
+
+Look for HTTP 200, the expected `plants` count and an empty `errors` array. Plants without a device drop
+out of the count once they have messages. Check `sent` and `skipped`.
+An empty `sent` is normal during quiet hours or when nothing is due. `pushed` counts deliveries per message.
+Resolve a 401 by checking the two copies of the tick secret and the function's JWT setting. See
+[RUNBOOK.md](RUNBOOK.md) for other failures.
+
+### C2. Enable scheduling and publish the clients
+
+After a successful manual tick, enable the five-minute job and check its state.
+
+```sql
+select cron.alter_job(jobid, active := true)
+from cron.job where jobname = 'olvar-agent-tick';
+select schedule, active from cron.job where jobname = 'olvar-agent-tick';
+```
+
+Expect `*/5 * * * *` and `true`. Check the next scheduled invocation in the function logs.
+Then deploy the matching **olvar-dashboard** web export and iOS build. Pin its database types to this
+gateway revision, use the same Supabase project URL and publishable key, and set the public VAPID key
+before exporting web if enabled. See the [dashboard deployment guide](https://github.com/olvar-gh/olvar-dashboard/blob/main/docs/DEPLOY.md).
+Sign in as the owner, check that earlier messages are visible and send a chat message. Verify Claude separately
+with the runbook if enabled. On a new installation, calibrate the soil probe after setup.
 
 ---
 
 ## Updating later
 
-Releases are git tags such as `v0.1.0`; [CHANGELOG.md](../CHANGELOG.md) says what each one changes and whether it
+Releases are git tags such as `v0.2.0`. [CHANGELOG.md](../CHANGELOG.md) says what each one changes and whether it
 has database migrations.
 
-**Order matters: the database first, then the Pi.** A new gateway may write a column that only a new migration
+**Apply database changes before updating any clients or the Pi.** A new gateway may write a column that only a new migration
 creates. Until that migration is on the project, every device update fails (the gateway retries and backs off) and
 readings slow down. So, for every release:
 
@@ -381,8 +479,29 @@ readings slow down. So, for every release:
    supabase migration list --remote        # every migration shows in the Remote column
    ```
 
-   If the release changes the chat function (the changelog says so), also run
-   `supabase functions deploy chat --use-api`.
+   For **v0.1.0 to v0.2.0**, expect `20261214000100_agent_core.sql`, `20261214000200_agent_mood_care.sql`,
+   `20261214000300_agent_cron.sql`, `20261214000400_agent_fixes.sql`, `20261214000500_agent_retries_and_timing.sql`,
+   `20261214000600_agent_care_day_reopening.sql`, `20261214000700_agent_link_and_reminder_retention.sql`,
+   `20261214000800_agent_care_day_finality.sql`, `20261214000900_agent_care_day_plant_removal_and_link_seal.sql`
+   `20261214001000_agent_care_day_backfill_and_delete_locks.sql`, `20261214001100_agent_care_day_own_clock.sql` and
+   `20261214001200_agent_care_day_backlog_and_owner.sql`.
+   These backfill old messages and settings in place. The last five migrations make completed plant-local care
+   days final. Nightly retention and changes to calibration, timezone, thresholds, profile, preset or sensor
+   links, including a plant's first sensor link, save pending days with their original inputs. The database
+   also saves pending days before storing late readings and before stored readings are changed or deleted.
+   A repeated local date keeps its saved result. A finished day is evaluated as of its own local midnight:
+   readings recorded after it, the time of the request and the sensor's online or offline status do not
+   change it.
+   Only deleting the plant removes saved days. The unfinished day uses the current sensor and settings.
+   A change of the plant's or the sensor's owner also saves pending days first.
+   The last migration saves every finished day since each plant was created, so `db push` runs longer than
+   usual: about 8 seconds per plant for 90 days of one-minute readings on the local stack, more on a small
+   hosted instance. It sets its own 30 minute statement timeout and holds the care locks, so the nightly job
+   and late readings wait for it. Let it finish; the first care overview afterwards is fast.
+   Never reset the hosted database or load the local seed. After the migrations, follow **A6** for all
+   three functions, secrets and Vault, then **C1 and C2** for verification and the dashboard release.
+   Keep the owner and device already registered. For subsequent upgrades, pause an active job before changing the functions
+   or their credentials (see [RUNBOOK.md](RUNBOOK.md)).
 
 2. **On the Pi:**
 
@@ -393,7 +512,7 @@ readings slow down. So, for every release:
 
    Without a tag it lists the newest ones. It checks out the tag, re-runs `install.sh` (pinned dependencies,
    config files) and restarts the gateway. Your `gateway.env` and MQTT passwords are kept. The output includes a
-   line such as `olvar-gateway 0.1.0 (v0.1.0)`: the installed version and the tag.
+   line such as `olvar-gateway 0.2.0 (v0.2.0)`: the installed version and the tag.
 
 3. **Check:** `sudo -u olvar /opt/olvar-gateway/venv/bin/python -m olvar_gateway status` shows `last_error: none`,
    and within five minutes the `gateways` row shows the new `version`.

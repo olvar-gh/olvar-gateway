@@ -5,6 +5,67 @@ and versions follow [Semantic Versioning](https://semver.org/). Each release is 
 
 ## [Unreleased]
 
+### Fixed
+
+- New SQLite outbox and dead-letter tables omit SQL comments without changing their columns.
+- The Python checker requires static SQL and flags `--` and `/*` even inside quoted SQL text.
+  Pass values containing these markers as bound parameters.
+- The checker resolves class-private names in SQL statements and preserves Python UTF-8 byte
+  order marks under `--fix`. Files it cannot decode or parse fail the check without stopping the scan.
+- Plant replies and fallbacks count Unicode code points so text limits never split a surrogate pair.
+
+## [0.2.0] - 2026-12-14
+
+Agent space brings care and sensor updates into the plant conversation. Apply the additive migrations
+(`20261214000100_agent_core.sql`, `20261214000200_agent_mood_care.sql`, `20261214000300_agent_cron.sql`,
+`20261214000400_agent_fixes.sql`, `20261214000500_agent_retries_and_timing.sql`,
+`20261214000600_agent_care_day_reopening.sql`, `20261214000700_agent_link_and_reminder_retention.sql`,
+`20261214000800_agent_care_day_finality.sql`, `20261214000900_agent_care_day_plant_removal_and_link_seal.sql`,
+`20261214001000_agent_care_day_backfill_and_delete_locks.sql`, `20261214001100_agent_care_day_own_clock.sql` and
+`20261214001200_agent_care_day_backlog_and_owner.sql`),
+deploy all three Edge Functions and configure the scheduler before shipping the dashboard. See
+[DEPLOY.md](docs/DEPLOY.md) and the [agent contract](contracts/agent.v1.md). Existing readings and chats
+remain available. The MQTT contract and firmware are unchanged.
+
+### Added
+
+- Plant mood, care history and streaks, per-plant settings, reminders, insights and a read cursor for chat.
+- `care-log` records one or more care actions with a conversation event and a thank-you, or schedules a reminder.
+- `agent-tick` checks plants every five minutes for welcomes, mood changes, check-ins, reminders, morning
+  summaries and weekly insights. Quiet hours and schedules use each plant's local time.
+- Optional APNs and Web Push delivery for proactive messages, with owner preferences and subscription management.
+
+### Changed
+
+- Push notifications use the category `CARE_PROMPT_REMIND` when a care card has a remind time, so iOS can offer
+  "Remind me later"; Web Push keeps high urgency for both care prompt categories.
+- agent-tick rechecks quiet hours after each slow model call and holds needs for the morning summary instead of
+  writing into quiet hours; local wall times after a daylight saving change resolve to the right instant.
+- Weekly insights claim faster drying on bright days only with a real light contrast, and a watering rhythm only
+  from distinct watering days.
+- Quiet times reject `24:00`. Reminder requests are idempotent. A daily job removes retry keys older than seven days.
+- Completed plant-local care days are final. Nightly retention and changes to calibration, timezone, thresholds,
+  profile, preset or sensor links, including a plant's first sensor link, save pending days with their original
+  inputs. The database saves pending days before storing late readings and before stored readings are changed
+  or deleted. Repeated dates keep their saved results. The unfinished day uses only the current settings and
+  linked sensor.
+- A finished care day is evaluated as of its own local midnight, so its preview and its saved record agree at any
+  time and in any order. Readings recorded after that midnight, the time of the request and the sensor's online or
+  offline status no longer change it. The gateway's status upsert takes no care lock.
+- The upgrade saves every finished, unsaved care day of every existing plant, so the first care overview after
+  deploying no longer evaluates months of history and times out. Changing the owner of a plant or of its sensor
+  saves pending days first, so the owner's preview of a finished day no longer depends on who can see the sensor.
+  The service role may run `apply_retention()` for the recovery steps in the runbook.
+- Only deleting a plant or its owner account removes the plant's saved days. Both paths take the retention
+  lock before locking plant rows to avoid a deadlock with nightly retention.
+- agent-tick checks quiet hours once more right before a push is handed to APNs or Web Push and holds the need for
+  the morning summary when quiet hours began in the meantime; an outage that settles after the morning summary
+  still produces one alert.
+- CI checks code and configuration for comments with `deno lint` and `tools/no_comments.py`.
+- `chat` includes mood and recent care in replies and suggests quick actions. The request, reply envelope and
+  rate limits stay compatible. All three functions have deterministic text when Claude is unavailable.
+- CI runs Deno tests across all functions and shared code, including stubbed push delivery.
+
 ## [0.1.0] - 2026-11-20
 
 First public release. One owner, one peace lily, one ESP32 sensor, one Raspberry Pi 3B gateway and a hosted
@@ -54,5 +115,6 @@ Supabase project.
 - Fake ESP32 publisher, a Mosquitto compose file and end-to-end tests against the local Supabase stack.
 - CI: ruff, pytest, pgTAP, generated-types check, Deno tests for the chat function and shellcheck.
 
-[Unreleased]: https://github.com/olvar-gh/olvar-gateway/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/olvar-gh/olvar-gateway/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/olvar-gh/olvar-gateway/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/olvar-gh/olvar-gateway/releases/tag/v0.1.0

@@ -211,7 +211,6 @@ def test_nan_and_infinity_rejected(literal):
 
 
 def test_overflowing_float_rejected():
-    # json.loads turns 1e400 into inf; the model must still refuse it.
     raw = payload().replace(b'"lux": 1520.0', b'"lux": 1e400')
     with pytest.raises(InvalidMessage):
         parse_message(TOPIC, raw)

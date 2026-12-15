@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Installs or re-installs the gateway on Raspberry Pi OS Lite 64-bit (Trixie). Safe to run again.
-# Usage: sudo deploy/install.sh        (optional: OLVAR_LAN_SUBNET=192.168.1.0/24 to skip subnet detection)
 set -euo pipefail
 
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -15,7 +13,6 @@ NFT_INCLUDE='include "/etc/nftables.d/*.nft"'
 
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
-# Containers used for verification have no running systemd; everything else still gets installed.
 has_systemd() { [[ -d /run/systemd/system ]]; }
 
 [[ $EUID -eq 0 ]] || die "run with sudo: sudo $0"

@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1.0.13";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
   type AnthropicConfig,
   anthropicConfigFromEnv,
@@ -42,7 +42,6 @@ const ok = (text: string) => message([{ type: "text", text }]);
 const status = (code: number, headers: Record<string, string> = {}) => () =>
   new Response("nope", { status: code, headers });
 
-/** A fake clock: sleep() advances it instead of waiting. */
 function clock() {
   let t = 1_000_000;
   const sleeps: number[] = [];
@@ -90,8 +89,6 @@ Deno.test("request: Messages API url, headers and body with the system prompt at
   });
 });
 
-// Sonnet 5.5 rejects thinking "disabled"; "between_tools" is Sonnet 5.5 only; Haiku 5.5 accepts adaptive at any
-// effort. Adaptive + medium is the one setting valid for both, so the body must not depend on the model.
 for (const model of ["claude-sonnet-5-5", "claude-haiku-5-5"]) {
   Deno.test(`request: ${model} gets adaptive thinking at medium effort and room for thinking plus the reply`, async () => {
     const s = stubFetch([ok("hello")]);
@@ -118,7 +115,12 @@ Deno.test("env config: defaults and overrides", () => {
     ANTHROPIC_TIMEOUT_MS: "30000",
     ANTHROPIC_BUDGET_MS: "70000",
   }));
-  assertEquals([o.baseUrl, o.model, o.timeoutMs, o.budgetMs], ["http://127.0.0.1:9", "claude-haiku-5-5", 30_000, 70_000]);
+  assertEquals([o.baseUrl, o.model, o.timeoutMs, o.budgetMs], [
+    "http://127.0.0.1:9",
+    "claude-haiku-5-5",
+    30_000,
+    70_000,
+  ]);
 });
 
 Deno.test("response: only text blocks reach the user, thinking blocks are dropped", async () => {
@@ -137,10 +139,12 @@ Deno.test("response: a reply cut off at max_tokens is still used", async () => {
   assertEquals((await chatCompletion(cfg(s.f), PROMPT)).content, "I am a bit thir");
 });
 
-for (const [name, first] of [["429", status(429)], ["5xx", status(503)], ["529 overloaded", status(529)], [
-  "empty reply",
-  ok("  "),
-]] as const) {
+for (
+  const [name, first] of [["429", status(429)], ["5xx", status(503)], ["529 overloaded", status(529)], [
+    "empty reply",
+    ok("  "),
+  ]] as const
+) {
   Deno.test(`retry: ${name} is retried once and the retry can succeed`, async () => {
     const s = stubFetch([first, ok("second time lucky")]);
     assertEquals((await completeWithRetry(cfg(s.f), PROMPT)).content, "second time lucky");
@@ -231,7 +235,6 @@ Deno.test("retry-after: a delay that does not fit the budget returns the error w
 
 Deno.test("retry-after: a delay that leaves too little time for the retry call is not waited for", async () => {
   const c = clock();
-  // 50 s budget, 1 s per-call timeout: a 49.5 s wait leaves 0.5 s, less than one call needs.
   const s = stubFetch([status(529, { "retry-after": "49.5" })]);
   await assertRejects(() => completeWithRetry(cfg(s.f, c), PROMPT), AnthropicError, "http 529");
   assertEquals([c.sleeps, s.bodies.length], [[], 1]);
@@ -246,7 +249,7 @@ Deno.test("budget: the retry's timeout is cut to what is left of the budget", as
     return realTimeout.call(AbortSignal, ms);
   };
   const f: typeof fetch = () => {
-    t += 40_000; // each call takes 40 s of the fake clock
+    t += 40_000;
     return Promise.resolve(new Response("busy", { status: 503 }));
   };
   try {
@@ -254,7 +257,6 @@ Deno.test("budget: the retry's timeout is cut to what is left of the budget", as
       () => completeWithRetry(cfg(f, { now: () => t, timeoutMs: 45_000, budgetMs: 70_000 }), PROMPT),
       AnthropicError,
     );
-    // 70 s budget and the first call used 40 s: the 30 s left is enough for a retry, and the retry gets only that.
     assertEquals([e.message, timeouts], ["http 503", [45_000, 30_000]]);
   } finally {
     AbortSignal.timeout = realTimeout;
@@ -309,10 +311,8 @@ Deno.test("budget: counted from startedAt, so time spent before the call shorten
   };
   try {
     const s = stubFetch([ok("hi")]);
-    // 50 s budget, 20 s already spent on the database before the call: the call gets 30 s, not 45 s.
     await completeWithRetry(cfg(s.f, { ...c, timeoutMs: 45_000 }), PROMPT, c.now() - 20_000);
     assertEquals(timeouts, [30_000]);
-    // A budget already used up returns a timeout without calling the API.
     const none = stubFetch([]);
     await assertRejects(
       () => completeWithRetry(cfg(none.f, c), PROMPT, c.now() - 50_000),
@@ -333,4 +333,18 @@ Deno.test("budget: with the defaults, a 429 Retry-After that would end past 50 s
     AnthropicError,
   );
   assertEquals([e.message, c.sleeps, s.bodies.length], ["http 429", [], 1]);
+});
+
+Deno.test("response: 2000 code points fit even with an emoji", async () => {
+  const text = `${"a".repeat(1996)}🌱abc`;
+  const { content } = await chatCompletion(cfg(stubFetch([ok(text)]).f), PROMPT);
+  assertEquals(content, text);
+});
+
+Deno.test("response: a 2000 code point cut keeps the final emoji intact", async () => {
+  const prefix = `${"a".repeat(1999)}🌱`;
+  const { content } = await chatCompletion(cfg(stubFetch([ok(`${prefix}🌱`)]).f), PROMPT);
+  assert(content.isWellFormed());
+  assertEquals(Array.from(content).length, 2000);
+  assertEquals(content, prefix);
 });
