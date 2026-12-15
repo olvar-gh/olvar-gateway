@@ -1,6 +1,8 @@
-import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert@1.0.13";
-import { anchoredHistory, type ChatRow, type PlantContext } from "./context.ts";
-import type { ChatTurn } from "./anthropic.ts";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import type { ChatTurn } from "../_shared/anthropic.ts";
+import type { PlantContext } from "../_shared/context.ts";
+import type { ChatRow, MoodRow } from "../_shared/types.ts";
+import { anchoredHistory } from "./history.ts";
 import { AdmitError, createHandler, type NewReply, type Store, withErrorBoundary } from "./handler.ts";
 
 const OWNER = "11111111-1111-4111-8111-111111111111";
@@ -25,6 +27,11 @@ class MemoryStore implements Store {
   }
 
   timezone = "UTC";
+  mood: MoodRow | null = null;
+
+  seed(r: Partial<ChatRow> & Pick<ChatRow, "role" | "content">): ChatRow {
+    return this.make({ plant_id: PLANT, reply_to: null, created_at: "2026-11-16T05:04:30Z", ...r });
+  }
 
   loadContext(): Promise<Omit<PlantContext, "now">> {
     return Promise.resolve({
@@ -55,6 +62,7 @@ class MemoryStore implements Store {
       latest: { recorded_at: READING_AT, temperature_c: 23, humidity_pct: 50, lux: 1500, soil_pct: 60 },
       hourly: [],
       daily: [],
+      mood: this.mood,
     });
   }
 
@@ -69,6 +77,10 @@ class MemoryStore implements Store {
 
   private make(r: Partial<ChatRow> & Pick<ChatRow, "plant_id" | "role" | "content" | "reply_to">): ChatRow {
     const row: ChatRow = {
+      kind: "text",
+      payload: {},
+      trigger: null,
+      dedupe_key: null,
       based_on_reading_at: null,
       model: null,
       tokens_in: null,
@@ -76,7 +88,7 @@ class MemoryStore implements Store {
       error: null,
       ...r,
       id: this.nextId++,
-      created_at: new Date().toISOString(),
+      created_at: r.created_at ?? new Date().toISOString(),
     };
     this.rows.push(row);
     return { ...row };
@@ -85,8 +97,9 @@ class MemoryStore implements Store {
 
 type StubReply = (body: { system: string; messages: ChatTurn[] }) => Response | Promise<Response>;
 
-/** A local HTTP server standing in for api.anthropic.com, reached through ANTHROPIC_BASE_URL. */
-async function withStub(fn: (s: { url: string; bodies: Record<string, unknown>[]; replies: StubReply[] }) => Promise<void>) {
+async function withStub(
+  fn: (s: { url: string; bodies: Record<string, unknown>[]; replies: StubReply[] }) => Promise<void>,
+) {
   const bodies: Record<string, unknown>[] = [];
   const replies: StubReply[] = [];
   const ac = new AbortController();
@@ -209,7 +222,10 @@ for (const [name, replies, error, timeoutMs] of failures) {
 
 Deno.test("retry: a 429 with Retry-After is retried once after the delay and the answer is stored", async () => {
   await withStub(async (s) => {
-    s.replies.push(() => new Response("slow down", { status: 429, headers: { "retry-after": "0" } }), answer("Hi again."));
+    s.replies.push(
+      () => new Response("slow down", { status: 429, headers: { "retry-after": "0" } }),
+      answer("Hi again."),
+    );
     const { post } = setup(s.url);
     const { reply } = await (await post({ plant_id: PLANT, message: "hi" })).json();
     assertEquals([reply.content, reply.error], ["Hi again.", null]);
@@ -352,5 +368,139 @@ Deno.test("timezone: a database-valid posix/ zone still gets a reply instead of 
     assertEquals((await res.json()).reply.content, "Annyeong!");
     assertEquals(store.rows.map((r) => r.role), ["user", "plant"]);
     assertStringIncludes((s.bodies[0] as { system: string }).system, "(Asia/Seoul)");
+  });
+});
+
+const THIRSTY: MoodRow = {
+  plant_id: PLANT,
+  mood: "thirsty",
+  headline: "A little thirsty",
+  detail: "Soil is drying out, light and air are fine",
+  metric: "soil",
+  since: "2026-11-16T02:00:00Z",
+  based_on_reading_at: READING_AT,
+  in_quiet_hours: false,
+  computed_at: "2026-11-16T05:05:00Z",
+};
+
+Deno.test("reply row: kind text, trigger reply, payload with the mood and suggestions; response shape unchanged", async () => {
+  await withStub(async (s) => {
+    s.replies.push(answer("A sip would be lovely."));
+    const { store, post } = setup(s.url);
+    store.mood = THIRSTY;
+    const res = await post({ plant_id: PLANT, message: "How are you?" });
+    const body = await res.json();
+    assertEquals(Object.keys(body), ["reply"]);
+    const { reply } = body;
+    assertEquals([reply.role, reply.kind, reply.trigger, reply.reply_to], ["plant", "text", "reply", store.rows[0].id]);
+    assertEquals(reply.payload, {
+      mood: "thirsty",
+      suggestions: [
+        { label: "When do I need water?", action: "send" },
+        { label: "Log watering", action: "open_log_care" },
+      ],
+    });
+    assertEquals(store.rows[1].payload, reply.payload);
+    const system = (s.bodies[0] as { system: string }).system;
+    assertStringIncludes(system, "MOOD: A little thirsty (thirsty, since");
+    assertStringIncludes(system, "Tone right now: You are a little thirsty");
+  });
+});
+
+Deno.test("suggestions: a care question gets the care history first; at most 2, labels up to 28 chars", async () => {
+  await withStub(async (s) => {
+    s.replies.push(answer("Tomorrow morning would be perfect."));
+    const { post } = setup(s.url);
+    const { reply } = await (await post({ plant_id: PLANT, message: "When should I water you?" })).json();
+    assertEquals(reply.payload.suggestions, [
+      { label: "Show my care history", action: "open_care" },
+      { label: "When do I need water?", action: "send" },
+    ]);
+    assert(!("mood" in reply.payload), "no mood key when the mood is unknown");
+    for (const sug of reply.payload.suggestions) assert(sug.label.length <= 28);
+  });
+});
+
+Deno.test("fallback: without an API key the stored fallback still carries suggestions and no Claude call is made", async () => {
+  await withStub(async (s) => {
+    const { store, post, logs } = setup(s.url);
+    const handler = withErrorBoundary(createHandler({
+      store,
+      verifyUser: (jwt) => Promise.resolve(jwt.slice(4)),
+      anthropic: { baseUrl: s.url, apiKey: "", model: "claude-sonnet-5-5", timeoutMs: 1000 },
+      now: () => new Date("2026-11-16T05:05:00Z"),
+      log: (e) => logs.push(e),
+    }));
+    void post;
+    store.mood = { ...THIRSTY, mood: "offline", headline: "Can't feel my sensor", detail: "No readings since 14:00" };
+    const res = await handler(
+      new Request("http://localhost/functions/v1/chat", {
+        method: "POST",
+        headers: { Authorization: `Bearer jwt-${OWNER}` },
+        body: JSON.stringify({ plant_id: PLANT, message: "hi" }),
+      }),
+    );
+    const { reply } = await res.json();
+    assertEquals([reply.error, reply.model, reply.trigger, reply.kind], [
+      "ANTHROPIC_API_KEY is not set",
+      null,
+      "reply",
+      "text",
+    ]);
+    assertStringIncludes(reply.content, "I can't find my words right now.");
+    assertEquals(reply.payload.suggestions[0], { label: "How do I check the sensor?", action: "send" });
+    assertEquals(s.bodies.length, 0);
+    assertEquals(logs[0], {
+      event: "anthropic_failed",
+      plant_id: PLANT,
+      message_id: store.rows[0].id,
+      error: "ANTHROPIC_API_KEY is not set",
+    });
+  });
+});
+
+Deno.test("history: proactive messages, events and care_logged cards reach the prompt as context lines, not turns", async () => {
+  await withStub(async (s) => {
+    const { store, post } = setup(s.url);
+    store.seed({ role: "plant", trigger: "welcome", content: "Hi, I'm Lily! Ask me anything." });
+    s.replies.push(answer("Hello there!"));
+    await post({ plant_id: PLANT, message: "hello" });
+    store.seed({
+      role: "plant",
+      kind: "care_prompt",
+      trigger: "mood_change",
+      content: "I'm a little thirsty.",
+      payload: { care_kind: "watered", title: "Water me today?", body: "About one glass.", actions: [] },
+    });
+    store.seed({
+      role: "event",
+      kind: "event",
+      content: "Watered, 05:04",
+      payload: { label: "Watered, 05:04", kinds: ["watered"], occurred_at: READING_AT },
+    });
+    store.seed({ role: "user", kind: "care_logged", content: "Logged: watered" });
+    store.seed({ role: "plant", trigger: "care_thanks", content: "Thank you for the water!" });
+
+    s.replies.push(answer("Much better now."));
+    const res = await post({ plant_id: PLANT, message: "Feeling better?" });
+    assertEquals(res.status, 200);
+    const body = s.bodies[1] as { system: string; messages: ChatTurn[] };
+    assertEquals(body.messages.map((m) => m.content), ["hello", "Hello there!", "Feeling better?"]);
+    assertAlternatingPrompt(body.messages);
+    assertStringIncludes(body.system, "RECENT CHAT EVENTS (oldest first;");
+    for (
+      const line of [
+        "] Hi, I'm Lily! Ask me anything.",
+        "] I'm a little thirsty. (card: Water me today?)",
+        "] Watered\n",
+        "[care_logged ",
+        "] Thank you for the water!",
+      ]
+    ) {
+      assertStringIncludes(body.system + "\n", line);
+    }
+    assert(body.system.indexOf("RECENT CHAT EVENTS") > body.system.indexOf("CARE NOTES"), "lines follow the context");
+    const { reply } = await res.json();
+    assertEquals(reply.payload.suggestions[0], { label: "Show my care history", action: "open_care" });
   });
 });

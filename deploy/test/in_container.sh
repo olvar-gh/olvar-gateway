@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Runs inside the container started by verify.sh.
 set -euo pipefail
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
@@ -9,7 +8,6 @@ expect_mode() { [[ $(stat -c '%a %U:%G' "$1") == "$2" ]] || fail "$1 is $(stat -
 until [[ $(systemctl is-system-running 2>/dev/null) =~ ^(running|degraded)$ ]]; do sleep 1; done
 
 useradd -m pi
-# Same shape as the real first release: an annotated tag named like v0.1.0, version from pyproject.toml.
 tag=v$(sed -n 's/^version = "\(.*\)"$/\1/p' /src/pyproject.toml)
 origin=/srv/origin
 mkdir -p "$origin"
@@ -29,7 +27,7 @@ grep -q "fill in /etc/olvar-gateway/gateway.env" /tmp/install1.log || fail "inst
 ok "install.sh is idempotent (second run)"
 [[ -z $(find "$repo" -user root) ]] || fail "install.sh left root-owned files in the clone"
 
-id olvar | grep -q 'groups=.*(olvar)' || fail "olvar user"
+id olvar | grep 'groups=.*(olvar)' >/dev/null || fail "olvar user"
 expect_mode /etc/olvar-gateway "750 root:olvar"
 expect_mode /etc/olvar-gateway/gateway.env "640 root:olvar"
 expect_mode /etc/mosquitto/acl "600 mosquitto:mosquitto"
@@ -39,11 +37,10 @@ ok "user, permissions, nftables include"
 systemd-analyze verify /etc/systemd/system/olvar-gateway.service
 ok "systemd-analyze verify"
 nft -c -f /etc/nftables.conf
-nft list table inet olvar | grep -Eq 'ip saddr [0-9.]+/[0-9]+ tcp dport 1883 accept' || fail "nftables olvar table"
+nft list table inet olvar | grep -E 'ip saddr [0-9.]+/[0-9]+ tcp dport 1883 accept' >/dev/null || fail "nftables olvar table"
 ok "nftables rules loaded"
 grep -q '^SystemMaxUse=50M' /etc/systemd/journald.conf.d/olvar.conf || fail "journald cap"
 
-# The exact commands from docs/DEPLOY.md, with passwords fed on stdin instead of typed.
 add_gateway_user() {
   if sudo test -f /etc/mosquitto/passwd; then
     printf 'gwpass\ngwpass\n' | sudo mosquitto_passwd /etc/mosquitto/passwd olvar-gateway

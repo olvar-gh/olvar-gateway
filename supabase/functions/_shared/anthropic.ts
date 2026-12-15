@@ -3,7 +3,6 @@ export interface ChatTurn {
   content: string;
 }
 
-/** A Messages API prompt: the system prompt goes in the top-level `system` field, not in `messages`. */
 export interface Prompt {
   system: string;
   messages: ChatTurn[];
@@ -13,9 +12,7 @@ export interface AnthropicConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
-  /** Deadline for one API call, including reading the body. */
   timeoutMs: number;
-  /** Deadline for all calls of one chat message together, including a Retry-After wait, counted from `startedAt`. */
   budgetMs?: number;
   fetch?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
@@ -34,7 +31,6 @@ export class AnthropicError extends Error {
     message: string,
     readonly retryable: boolean,
     readonly status?: number,
-    /** From the Retry-After header of a 429 or 5xx response. */
     readonly retryAfterMs?: number,
   ) {
     super(message);
@@ -44,17 +40,11 @@ export class AnthropicError extends Error {
 
 export const ANTHROPIC_VERSION = "2026-10-21";
 export const DEFAULT_MODEL = "claude-sonnet-5-5";
-// Adaptive thinking at medium effort is valid on both Claude Sonnet 5.5 and Claude Haiku 5.5. Sonnet 5.5 rejects
-// thinking "disabled", and its "between_tools" is rejected by every other model, so neither is sent.
 export const THINKING = { type: "adaptive" } as const;
 export const EFFORT = "medium";
-// Thinking counts toward max_tokens, so this leaves room for the reasoning plus a reply of 1 to 4 short sentences.
 export const MAX_TOKENS = 4000;
 export const DEFAULT_TIMEOUT_MS = 45_000;
-// Counted from when the request arrives. Leaves about 5 s to store the reply or fallback, so the function answers
-// within about 55 s, before the dashboard offers Retry for an unanswered question at 60 s.
 export const DEFAULT_BUDGET_MS = 50_000;
-// A retry is only worth sending if it has at least this long (or the whole per-call timeout, if shorter) to finish.
 const MIN_RETRY_MS = 10_000;
 
 export function anthropicConfigFromEnv(env: { get(name: string): string | undefined }): AnthropicConfig {
@@ -67,7 +57,6 @@ export function anthropicConfigFromEnv(env: { get(name: string): string | undefi
   };
 }
 
-/** Seconds or an HTTP date, as Retry-After allows; null when absent or unreadable. */
 export function parseRetryAfter(value: string | null, nowMs: number): number | null {
   if (value === null || value.trim() === "") return null;
   const seconds = Number(value);
@@ -76,7 +65,11 @@ export function parseRetryAfter(value: string | null, nowMs: number): number | n
   return Number.isNaN(at) ? null : Math.max(0, at - nowMs);
 }
 
-export async function chatCompletion(cfg: AnthropicConfig, prompt: Prompt, timeoutMs = cfg.timeoutMs): Promise<Completion> {
+export async function chatCompletion(
+  cfg: AnthropicConfig,
+  prompt: Prompt,
+  timeoutMs = cfg.timeoutMs,
+): Promise<Completion> {
   if (!cfg.apiKey) throw new AnthropicError("ANTHROPIC_API_KEY is not set", false);
   const doFetch = cfg.fetch ?? fetch;
   const signal = AbortSignal.timeout(timeoutMs);
@@ -89,7 +82,6 @@ export async function chatCompletion(cfg: AnthropicConfig, prompt: Prompt, timeo
         "x-api-key": cfg.apiKey,
         "anthropic-version": ANTHROPIC_VERSION,
       },
-      // No temperature: API version 2026-10-21 rejects sampling parameters.
       body: JSON.stringify({
         model: cfg.model,
         max_tokens: MAX_TOKENS,
@@ -99,7 +91,6 @@ export async function chatCompletion(cfg: AnthropicConfig, prompt: Prompt, timeo
         output_config: { effort: EFFORT },
       }),
       signal,
-      // A redirect would carry x-api-key to the new host, so none is followed.
       redirect: "error",
     });
   } catch (e) {
@@ -122,7 +113,6 @@ export async function chatCompletion(cfg: AnthropicConfig, prompt: Prompt, timeo
   try {
     text = await res.text();
   } catch (e) {
-    // headers can arrive long before a non-streaming body, so the deadline may expire while reading it
     throw new AnthropicError(signal.aborted ? "timeout" : `network: ${(e as Error).message}`, false, res.status);
   }
   try {
@@ -130,9 +120,7 @@ export async function chatCompletion(cfg: AnthropicConfig, prompt: Prompt, timeo
   } catch {
     throw new AnthropicError("invalid json", true, res.status);
   }
-  // A safety decline would come back the same way on a retry.
   if (data.stop_reason === "refusal") throw new AnthropicError("refusal", false, res.status);
-  // Thinking blocks are skipped: only the final text reaches the user.
   const content = (data.content ?? [])
     .filter((b) => b.type === "text" && typeof b.text === "string")
     .map((b) => b.text)
@@ -140,15 +128,13 @@ export async function chatCompletion(cfg: AnthropicConfig, prompt: Prompt, timeo
     .trim();
   if (!content) throw new AnthropicError("empty reply", true, res.status);
   return {
-    content: content.slice(0, 2000),
+    content: Array.from(content.toWellFormed()).slice(0, 2000).join(""),
     model: data.model ?? cfg.model,
     tokensIn: data.usage?.input_tokens ?? null,
     tokensOut: data.usage?.output_tokens ?? null,
   };
 }
 
-// One retry at most: each admitted message may cost two calls, which is what the daily cost cap assumes (§2.7).
-// Both calls and any Retry-After wait share one budget; a retry that cannot fit is not sent.
 export async function completeWithRetry(
   cfg: AnthropicConfig,
   prompt: Prompt,

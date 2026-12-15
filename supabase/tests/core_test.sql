@@ -1,12 +1,7 @@
--- pgTAP: core schema (T1). Self-contained fixtures inside one transaction, rolled back at the end, so it does not
--- depend on seed.sql (except that the profile must exist after migrations alone).
 begin;
 create extension if not exists pgtap with schema extensions;
 select plan(82);
 
--- ---------------------------------------------------------------------------------------------------------------
--- Fixtures (as postgres): owner A with a plant, an uncalibrated device, a gateway and readings; user B with nothing.
--- ---------------------------------------------------------------------------------------------------------------
 insert into auth.users (instance_id, id, aud, role, email) values
   ('00000000-0000-0000-0000-000000000000', '11111111-1111-4111-8111-111111111111', 'authenticated', 'authenticated', 'a@test.local'),
   ('00000000-0000-0000-0000-000000000000', '22222222-2222-4222-8222-222222222222', 'authenticated', 'authenticated', 'b@test.local');
@@ -27,9 +22,6 @@ insert into public.readings (device_id, recorded_at, boot_id, seq, uptime_ms, so
   ('test-dev-a', '2026-11-16 00:04Z', 'aaaa0001', 4, 240000, 4000),
   ('test-dev-a', '2026-11-16 00:05Z', 'aaaa0001', 5, 300000, null);
 
--- ---------------------------------------------------------------------------------------------------------------
--- Structure
--- ---------------------------------------------------------------------------------------------------------------
 select ok((select bool_and(relrowsecurity) from pg_class
            where oid in ('public.plant_profiles'::regclass, 'public.plants'::regclass, 'public.devices'::regclass,
                          'public.readings'::regclass, 'public.gateways'::regclass)),
@@ -41,9 +33,6 @@ select is((select count(*)::int from pg_publication_tables
           2, 'readings and devices are in the supabase_realtime publication');
 select col_is_unique('public', 'readings', array['device_id', 'boot_id', 'seq'], 'readings dedup key is unique');
 
--- ---------------------------------------------------------------------------------------------------------------
--- Spathiphyllum profile: created by migration, idempotent
--- ---------------------------------------------------------------------------------------------------------------
 select is((select count(*)::int from public.plant_profiles where id = 'spathiphyllum'), 1,
           'spathiphyllum profile exists after migrations');
 select ok((select public.valid_threshold_overrides(thresholds)
@@ -71,9 +60,6 @@ select is((select count(*)::int from public.plant_profiles where id = 'spathiphy
 select is((select common_name from public.plant_profiles where id = 'spathiphyllum'), 'Peace lily',
           're-applying the profile migration restores its values');
 
--- ---------------------------------------------------------------------------------------------------------------
--- Constraints (as postgres)
--- ---------------------------------------------------------------------------------------------------------------
 select throws_ok($$insert into public.devices (id) values ('olvar-gateway')$$, '23514', null,
                  'device id olvar-gateway is reserved');
 select throws_ok($$insert into public.devices (id) values ('AB')$$, '23514', null, 'malformed device id is rejected');
@@ -96,9 +82,6 @@ select throws_ok($$insert into public.readings (device_id, recorded_at, boot_id,
 select throws_ok($$insert into public.readings (device_id, recorded_at, boot_id, seq, uptime_ms, soil_raw)
                    values ('test-dev-a', now(), 'aaaa0002', 0, 0, 4096)$$, '23514', null, 'soil_raw > 4095 is rejected');
 
--- ---------------------------------------------------------------------------------------------------------------
--- soil_pct(): null when uncalibrated, clamped, follows recalibration retroactively
--- ---------------------------------------------------------------------------------------------------------------
 select is(public.soil_pct(2000, null, null), null::real, 'soil_pct is null without calibration');
 select is(public.soil_pct(null, 3000, 1000), null::real, 'soil_pct is null for a failed read');
 select is(public.soil_pct(2000, 3000, 1000), 50::real, 'soil_pct midpoint is 50');
@@ -117,8 +100,6 @@ select results_eq(
   $$values (100::real), (50::real), (25::real), (0::real), (0::real), (null::real)$$,
   'recalibration re-expresses past readings');
 
--- Gateway owner (as service_role, like the Pi): the heartbeat upsert names only its own columns, so it neither
--- changes nor clears owner_id; setup_plant.py's claim (id, owner_id) sets it and keeps the heartbeat columns.
 set local role service_role;
 insert into public.gateways (id, version, buffer_depth, last_seen_at) values ('test-gw-a', '0.2.0', 3, now())
 on conflict (id) do update set version = excluded.version, buffer_depth = excluded.buffer_depth,
@@ -136,9 +117,6 @@ select results_eq($$select owner_id, version, buffer_depth from public.gateways 
 delete from public.gateways where id = 'test-gw-new';
 reset role;
 
--- ---------------------------------------------------------------------------------------------------------------
--- Owner A (authenticated)
--- ---------------------------------------------------------------------------------------------------------------
 set local role authenticated;
 select set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
 
@@ -186,7 +164,6 @@ select throws_ok($$delete from public.readings$$, '42501', null, 'owner cannot d
 select throws_ok($$update public.plant_profiles set common_name = 'x'$$, '42501', null,
                  'owner cannot modify plant profiles');
 
--- malformed threshold overrides
 select throws_ok($$update public.plants set threshold_overrides = '{"co2": {"low": 1}}'$$, '23514', null,
                  'unknown metric in overrides is rejected');
 select throws_ok($$update public.plants set threshold_overrides = '{"lux": {"min": 1}}'$$, '23514', null,
@@ -201,7 +178,6 @@ select throws_ok($$update public.plants set threshold_overrides = '{"lux": 5}'$$
                  'non-object metric overrides are rejected');
 select throws_ok($$update public.plants set threshold_overrides = null$$, '23502', null, 'null overrides are rejected');
 
--- timezone validation
 select throws_ok($$update public.plants set timezone = 'Asia/Seol'$$, '22023', null, 'typo timezone is rejected');
 select throws_ok($$update public.plants set timezone = 'UTC+3'$$, '22023', null, 'POSIX offset timezone is rejected');
 select throws_ok($$update public.plants set timezone = ''$$, '22023', null, 'empty timezone is rejected');
@@ -209,9 +185,6 @@ select is((select timezone from public.plants), 'Europe/Berlin', 'rejected timez
 select lives_ok($$update public.plants set timezone = 'Asia/Seoul'$$, 'valid IANA timezone is accepted');
 select is((select timezone from public.plants), 'Asia/Seoul', 'valid timezone is stored');
 
--- ---------------------------------------------------------------------------------------------------------------
--- User B (authenticated, owns nothing)
--- ---------------------------------------------------------------------------------------------------------------
 select set_config('request.jwt.claims', '{"sub":"22222222-2222-4222-8222-222222222222","role":"authenticated"}', true);
 
 select is((select count(*)::int from public.plants), 0, 'other user sees no plants');
@@ -222,9 +195,6 @@ select is((select count(*)::int from public.gateways), 0, 'other user sees no ga
 update public.plants set nickname = 'Hacked' where id = 'aaaaaaaa-0000-4000-8000-000000000001';
 update public.devices set soil_dry_raw = 4000, soil_wet_raw = 100 where id = 'test-dev-a';
 
--- ---------------------------------------------------------------------------------------------------------------
--- anon: nothing granted
--- ---------------------------------------------------------------------------------------------------------------
 reset role;
 set local role anon;
 select set_config('request.jwt.claims', '{"role":"anon"}', true);
@@ -235,9 +205,6 @@ select throws_ok($$select * from public.readings$$, '42501', null, 'anon cannot 
 select throws_ok($$select * from public.readings_v$$, '42501', null, 'anon cannot read readings_v');
 select throws_ok($$select * from public.gateways$$, '42501', null, 'anon cannot read gateways');
 
--- ---------------------------------------------------------------------------------------------------------------
--- service_role (backend / gateway)
--- ---------------------------------------------------------------------------------------------------------------
 reset role;
 set local role service_role;
 select lives_ok($$insert into public.readings (device_id, recorded_at, boot_id, seq, uptime_ms, temperature_c)
@@ -247,9 +214,6 @@ select lives_ok($$update public.devices set status = 'online', last_seen_at = no
                 'service_role can update device status');
 select ok((select count(*) from public.plants) >= 1, 'service_role reads all plants');
 
--- ---------------------------------------------------------------------------------------------------------------
--- other user's writes changed nothing
--- ---------------------------------------------------------------------------------------------------------------
 reset role;
 select is((select nickname from public.plants where id = 'aaaaaaaa-0000-4000-8000-000000000001'), 'Lilly',
           'other user cannot rename the owner''s plant');

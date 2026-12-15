@@ -1,4 +1,4 @@
-# Runbook: operating the Pi gateway
+# Runbook for the Pi gateway and Agent space
 
 Commands run on the Pi over SSH (`ssh <pi-user>@olvar-gw.local`) unless they say otherwise. First-time setup is in
 [DEPLOY.md](DEPLOY.md).
@@ -37,7 +37,24 @@ Logs are capped at 50 MB in total.
 
 ## Update to a new release
 
-Push the release's migrations to Supabase **first** (on your computer), then update the Pi:
+On your computer, apply migrations, deploy the three Edge Functions, configure their secrets and verify a
+tick before publishing the dashboard web and iOS builds. Follow [Updating later](DEPLOY.md#updating-later).
+For v0.2.0, verify that the remote migration list includes all twelve files in order.
+
+- `20261214000100_agent_core.sql`
+- `20261214000200_agent_mood_care.sql`
+- `20261214000300_agent_cron.sql`
+- `20261214000400_agent_fixes.sql`
+- `20261214000500_agent_retries_and_timing.sql`
+- `20261214000600_agent_care_day_reopening.sql`
+- `20261214000700_agent_link_and_reminder_retention.sql`
+- `20261214000800_agent_care_day_finality.sql`
+- `20261214000900_agent_care_day_plant_removal_and_link_seal.sql`
+- `20261214001000_agent_care_day_backfill_and_delete_locks.sql`
+- `20261214001100_agent_care_day_own_clock.sql`
+- `20261214001200_agent_care_day_backlog_and_owner.sql`
+
+Once the database is up to date, update the Pi over SSH.
 
 ```sh
 cd ~/olvar-gateway
@@ -86,6 +103,39 @@ sudo systemctl restart mosquitto
 
 Calibrate the new probe in the app's Soil calibration screen.
 
+Unlinking saves all completed plant-local days with the old probe and its settings, even before the nightly
+job runs. Linking the new probe saves any still pending days first as well, so its readings never fill in
+earlier days. When the gateway uploads readings from a previous local day, the database saves pending days
+before storing those readings. Replacement, recalibration, timezone changes, new care targets and profile or
+preset edits leave saved days and their contribution to the streak intact. A date that becomes today again after
+a timezone change keeps its saved result. For an unfinished day, the app uses only the currently linked
+sensor and current settings. Until the new sensor reports, today may stop contributing to the streak.
+The app never combines the two sensors' readings for today.
+A finished plant-local day is evaluated as of its own end: only readings recorded before its local midnight count, and its last reading holds until that midnight when it is within 180 seconds of it, otherwise for one minute. The time of the request, readings recorded after that midnight and the sensor's online or offline status do not change a finished day; the offline cutoff applies only to today and the live mood. Reconnecting the old or new sensor before or after the nightly job therefore gives the
+same saved day.
+Saved days are removed only when the plant itself is deleted; nothing else purges them.
+
+## The nightly job was off for a long time
+
+The app evaluates every finished day that has no saved record yet, one day at a time. After a few weeks
+without the nightly `olvar-retention` job, the care overview can exceed the 8 second client timeout. Saving
+the pending days once fixes it. Use the direct connection string from **Connect** in the dashboard as
+`postgres`. The SQL Editor stops after 60 seconds. Limit the role and timeout changes to the recovery
+transaction so you can check the schedule as `postgres` afterwards.
+
+```sql
+begin;
+set local statement_timeout = '30min';
+set local role service_role;
+select public.apply_retention();
+commit;
+
+select jobname, active from cron.job where jobname = 'olvar-retention';
+```
+
+Expect about 8 seconds per plant for 90 days of one-minute readings. It also removes raw readings older than
+90 days, exactly as the nightly job does. Check that the query returns one row with `active` set to true.
+
 ## The Pi moved to a different network
 
 The firewall allows MQTT only from the subnet detected at install time. Re-run the installer; it detects the new
@@ -95,6 +145,76 @@ subnet (or pass it with `OLVAR_LAN_SUBNET=192.168.1.0/24`):
 cd ~/olvar-gateway
 sudo deploy/install.sh
 ```
+
+## Pause or resume proactive messages
+
+In the Supabase SQL Editor as the job owner, pause only the agent schedule. Telemetry, rollups, owner chat
+and care logging continue. A queued POST can still finish. Avoid manual dispatches during the pause.
+
+```sql
+select cron.alter_job(jobid, active := false)
+from cron.job where jobname = 'olvar-agent-tick';
+select jobid, schedule, active from cron.job where jobname = 'olvar-agent-tick';
+```
+
+Check for one row with `active = false`. To resume, run both statements with `active := true` in the first
+one. Verify `*/5 * * * *` and inspect the next tick. Pending reminders may be due when the job resumes.
+If the goal is just to mute push, use the owner's notification settings. The check-in mode
+`changes_only` still allows mood changes and reminders.
+
+## Inspect ticks
+
+Start with the SQL Editor. A successful cron run can still mean Vault was incomplete or the HTTP request
+failed. The dispatcher queues work asynchronously.
+
+```sql
+select j.active, r.start_time, r.end_time, r.status, r.return_message
+from cron.job j left join cron.job_run_details r on r.jobid = j.jobid
+where j.jobname = 'olvar-agent-tick'
+order by r.start_time desc limit 10;
+
+select name, updated_at from vault.secrets
+where name in ('olvar_agent_tick_url', 'olvar_agent_tick_secret');
+
+select plant_id, last_tick_at, last_mood, held_needs, tick_lease_until
+from public.agent_state order by last_tick_at desc;
+
+select id, plant_id, created_at, trigger, kind, error
+from public.chat_messages where dedupe_key is not null order by id desc limit 10;
+```
+
+In **Edge Functions → agent-tick → Logs**, look for `agent_tick` with plant, sent, skipped and error counts.
+Use [DEPLOY.md C1](DEPLOY.md#c1-run-one-manual-tick) for a fresh request ID and the matching
+`net._http_response` row when an extra tick is appropriate. Keep Vault plaintext, request headers, device
+tokens and subscription endpoints out of diagnostics.
+
+| Symptom | Check |
+|---|---|
+| No job or no runs | Confirm migration `20261214000300`, job name, active flag and cron schedule |
+| Cron succeeds, no invocation | Check both Vault names and nonempty values, then verify the project and URL path |
+| HTTP 401 | Compare the Vault secret with `AGENT_TICK_SECRET` and verify that only `agent-tick` disables gateway JWT checks |
+| HTTP 200 with errors | Look for `agent_tick_plant_failed` and the plant ID. Inspect schema and function revisions before the next run |
+| Timeout or `busy` | Check `last_tick_at` and logs first. Another call may still finish. The lease expires in 240 seconds |
+| No messages | Check the plant timezone, quiet hours, current mood and schedule. `already_sent` means the trigger was handled |
+| Messages without push | Check the matching notification switch, active subscriptions and `notify_skipped`, `push_failed` or `notify_failed` logs. Check APNs environment and topic before registering again |
+
+## Rotate scheduler and push credentials
+
+Use the same project and the secret names in [DEPLOY.md A6](DEPLOY.md#a6-deploy-the-functions-and-configure-the-agent).
+Keep previous credentials available for rollback until verification, unless compromised.
+
+- **Scheduler**. Pause the job and let pending requests finish. Generate a fresh value with
+  `openssl rand -hex 32`. Replace `AGENT_TICK_SECRET` in Edge Function Secrets and edit the existing
+  `olvar_agent_tick_secret` in Vault to the same value. Verify `olvar_agent_tick_url` before dispatching.
+  Run C1 while paused, check HTTP 200 and an empty `errors` array, then resume. If verification fails,
+  correct both copies before resuming.
+- **APNs**. Create a replacement key for the same app and environment. Update `APNS_KEY_ID` and
+  `APNS_PRIVATE_KEY` together, checking team, topic and environment. Verify a new eligible notification
+  on a registered device before revoking the old key. Check for other apps using a team key first.
+- **Web Push**. Generate a new pair, update both VAPID secrets and verify `VAPID_SUBJECT`. Rebuild and
+  publish web with the matching `EXPO_PUBLIC_VAPID_PUBLIC_KEY`. Existing subscriptions are tied to the
+  previous key. Unregister the old endpoint, unsubscribe in the browser and subscribe again on each
+  browser with the new build. Verify receipt on the next eligible message.
 
 ## Change the Anthropic key
 
@@ -123,7 +243,7 @@ HTTP 200 with a short fallback text. To see a real reply:
 ```sql
 select id, created_at, model, error
 from public.chat_messages
-where role = 'plant'
+where role = 'plant' and trigger = 'reply'
 order by id desc
 limit 1;
 ```

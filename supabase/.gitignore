@@ -1,8 +1,6 @@
-# Supabase CLI local state (never commit)
 .branches
 .temp
 
-# local env files (secrets)
 .env.keys
 .env.local
 .env.*.local

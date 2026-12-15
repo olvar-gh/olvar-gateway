@@ -1,10 +1,3 @@
-# Local development and tests only. Production uses the Mosquitto on the Pi (deploy/mosquitto)
-# and the hosted Supabase project; the local Supabase stack comes from `supabase start`.
-#
-#   docker compose -f dev/compose.yml up -d
-#
-# Every user below shares OLVAR_DEV_MQTT_PASSWORD. Auth and the ACL mirror docs/PLAN.md §5.5, so
-# a device can still write only its own topics.
 name: olvar-dev
 
 services:

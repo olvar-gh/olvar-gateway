@@ -221,7 +221,6 @@ class Gateway:
             interval=0.1,
         )
         assert connected and proc.proc.poll() is None, proc.output()
-        # The subscribe is sent from the CONNACK callback; give the SUBACK a moment.
         time.sleep(0.5)
         return proc
 

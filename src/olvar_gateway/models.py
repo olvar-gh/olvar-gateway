@@ -34,7 +34,6 @@ TELEMETRY_TOPIC_RE: Final = re.compile(r"olvar/v1/([^/]+)/telemetry")
 PG_INT_MAX: Final = 2**31 - 1
 PG_BIGINT_MAX: Final = 2**63 - 1
 
-# Physical ranges (inclusive). Values outside become null instead of rejecting the reading.
 SENSOR_RANGES: Final[dict[str, tuple[float, float]]] = {
     "temperature_c": (-40.0, 125.0),
     "humidity_pct": (0.0, 100.0),
@@ -54,7 +53,6 @@ class InvalidMessage(Exception):
 
 
 def _integral(value: Any) -> Any:
-    # JSON Schema "integer" accepts 2214.0; mirror that, but leave everything else to strict mode.
     if isinstance(value, float) and value.is_integer():
         return int(value)
     return value
@@ -64,15 +62,12 @@ Int = Annotated[int, BeforeValidator(_integral)]
 
 
 def _not_null(value: Any) -> Any:
-    # rssi_dbm is optional, not nullable: omit the key instead. Omitted stays None (default).
     if value is None:
         raise ValueError("must be an integer when present; omit the key instead of null")
     return value
 
 
 def _climate_sensor(value: Any) -> Any:
-    # Optional and lenient: a known name (any case, surrounding spaces ignored) is kept; anything
-    # else, including null and non-strings, counts as absent and never rejects the message.
     if isinstance(value, str) and (name := value.strip().lower()) in CLIMATE_SENSORS:
         return name
     return None
@@ -124,12 +119,12 @@ class Stamp(Protocol):
 
 
 @dataclass(frozen=True)
-class ReadingRow:  # == readings columns minus id/received_at
+class ReadingRow:
     device_id: str
     boot_id: str
     seq: int
     uptime_ms: int
-    recorded_at: datetime | None  # None until clock is trustworthy
+    recorded_at: datetime | None
     temperature_c: float | None
     humidity_pct: float | None
     lux: float | None
@@ -156,7 +151,7 @@ def parse_message(topic: str, payload: bytes) -> Telemetry:
         raise InvalidMessage("bad_encoding", str(exc)) from None
     try:
         data = json.loads(text, parse_constant=_reject_constant)
-    except ValueError as exc:  # JSONDecodeError and NaN/Infinity literals
+    except ValueError as exc:
         reason = "non_finite" if "not allowed" in str(exc) else "bad_json"
         raise InvalidMessage(reason, str(exc)) from None
     if not isinstance(data, dict):

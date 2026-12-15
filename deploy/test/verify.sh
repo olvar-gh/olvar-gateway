@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# T9 verification without a Pi: shellcheck, then a Debian Trixie arm64 container booted with systemd that runs
-# install.sh twice, the Mosquitto user commands from docs/DEPLOY.md, the service and update.sh.
-# Usage: deploy/test/verify.sh   (needs docker and shellcheck)
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."

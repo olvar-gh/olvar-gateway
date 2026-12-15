@@ -35,5 +35,4 @@ def setup(level: str = "INFO", stream: IO[str] | None = None) -> None:
     root = logging.getLogger()
     root.handlers[:] = [handler]
     root.setLevel(level)
-    # httpx logs every request at INFO; at one batch a minute that would drown the journal.
     logging.getLogger("httpx").setLevel(logging.WARNING)

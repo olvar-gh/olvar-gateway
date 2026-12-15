@@ -23,19 +23,189 @@ export type Database = {
           }
         },"public": {
           Tables: {
-            "chat_messages": {
+            "agent_settings": {
                   Row: {
-                    "based_on_reading_at": string | null,"content": string,"created_at": string,"error": string | null,"id": number,"model": string | null,"plant_id": string,"reply_to": number | null,"role": string,"tokens_in": number | null,"tokens_out": number | null
+                    "check_in_mode": string,"notify_care": boolean,"notify_morning": boolean,"notify_weekly_insight": boolean,"plant_id": string,"quiet_end": string,"quiet_start": string,"show_on_lock_screen": boolean,"updated_at": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "based_on_reading_at"?: string | null,"content": string,"created_at"?: string,"error"?: string | null,"id"?: never,"model"?: string | null,"plant_id": string,"reply_to"?: number | null,"role": string,"tokens_in"?: number | null,"tokens_out"?: number | null
+                    "check_in_mode"?: string,"notify_care"?: boolean,"notify_morning"?: boolean,"notify_weekly_insight"?: boolean,"plant_id": string,"quiet_end"?: string,"quiet_start"?: string,"show_on_lock_screen"?: boolean,"updated_at"?: string
                   }
                   Update: {
-                    "based_on_reading_at"?: string | null,"content"?: string,"created_at"?: string,"error"?: string | null,"id"?: never,"model"?: string | null,"plant_id"?: string,"reply_to"?: number | null,"role"?: string,"tokens_in"?: number | null,"tokens_out"?: number | null
+                    "check_in_mode"?: string,"notify_care"?: boolean,"notify_morning"?: boolean,"notify_weekly_insight"?: boolean,"plant_id"?: string,"quiet_end"?: string,"quiet_start"?: string,"show_on_lock_screen"?: boolean,"updated_at"?: string
                   }
                   Relationships: [
                     {
+      foreignKeyName: "agent_settings_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: true
+      referencedRelation: "chat_unread_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "agent_settings_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: true
+      referencedRelation: "plant_mood_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "agent_settings_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: true
+      referencedRelation: "plant_status_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "agent_settings_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: true
+      referencedRelation: "plants"
+      referencedColumns: ["id"]
+    }
+                  ]
+                },"agent_state": {
+                  Row: {
+                    "held_needs": (string)[],"last_mood": string | null,"last_mood_since": string | null,"last_tick_at": string | null,"plant_id": string,"tick_lease_until": string | null,"updated_at": string
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "held_needs"?: (string)[],"last_mood"?: string | null,"last_mood_since"?: string | null,"last_tick_at"?: string | null,"plant_id": string,"tick_lease_until"?: string | null,"updated_at"?: string
+                  }
+                  Update: {
+                    "held_needs"?: (string)[],"last_mood"?: string | null,"last_mood_since"?: string | null,"last_tick_at"?: string | null,"plant_id"?: string,"tick_lease_until"?: string | null,"updated_at"?: string
+                  }
+                  Relationships: [
+                    {
+      foreignKeyName: "agent_state_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: true
+      referencedRelation: "chat_unread_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "agent_state_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: true
+      referencedRelation: "plant_mood_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "agent_state_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: true
+      referencedRelation: "plant_status_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "agent_state_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: true
+      referencedRelation: "plants"
+      referencedColumns: ["id"]
+    }
+                  ]
+                },"care_events": {
+                  Row: {
+                    "created_at": string,"id": number,"kind": string,"note": string | null,"occurred_at": string,"plant_id": string,"source": string,"source_message_id": number | null
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "created_at"?: string,"id"?: never,"kind": string,"note"?: string | null,"occurred_at": string,"plant_id": string,"source": string,"source_message_id"?: number | null
+                  }
+                  Update: {
+                    "created_at"?: string,"id"?: never,"kind"?: string,"note"?: string | null,"occurred_at"?: string,"plant_id"?: string,"source"?: string,"source_message_id"?: number | null
+                  }
+                  Relationships: [
+                    {
+      foreignKeyName: "care_events_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "chat_unread_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "care_events_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "plant_mood_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "care_events_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "plant_status_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "care_events_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "plants"
+      referencedColumns: ["id"]
+    },{
+      foreignKeyName: "care_events_source_message_id_fkey"
+      columns: ["source_message_id"]
+isOneToOne: false
+      referencedRelation: "chat_messages"
+      referencedColumns: ["id"]
+    }
+                  ]
+                },"care_log_requests": {
+                  Row: {
+                    "created_at": string,"event_ids": (number)[],"idempotency_key": string,"message_ids": (number)[],"plant_id": string
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "created_at"?: string,"event_ids"?: (number)[],"idempotency_key": string,"message_ids"?: (number)[],"plant_id": string
+                  }
+                  Update: {
+                    "created_at"?: string,"event_ids"?: (number)[],"idempotency_key"?: string,"message_ids"?: (number)[],"plant_id"?: string
+                  }
+                  Relationships: [
+                    {
+      foreignKeyName: "care_log_requests_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "chat_unread_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "care_log_requests_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "plant_mood_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "care_log_requests_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "plant_status_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "care_log_requests_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "plants"
+      referencedColumns: ["id"]
+    }
+                  ]
+                },"chat_messages": {
+                  Row: {
+                    "based_on_reading_at": string | null,"content": string,"created_at": string,"dedupe_key": string | null,"error": string | null,"id": number,"kind": string,"model": string | null,"payload": NonNullable<Json>,"plant_id": string,"reply_to": number | null,"role": string,"tokens_in": number | null,"tokens_out": number | null,"trigger": string | null
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "based_on_reading_at"?: string | null,"content": string,"created_at"?: string,"dedupe_key"?: string | null,"error"?: string | null,"id"?: never,"kind"?: string,"model"?: string | null,"payload"?: NonNullable<Json>,"plant_id": string,"reply_to"?: number | null,"role": string,"tokens_in"?: number | null,"tokens_out"?: number | null,"trigger"?: string | null
+                  }
+                  Update: {
+                    "based_on_reading_at"?: string | null,"content"?: string,"created_at"?: string,"dedupe_key"?: string | null,"error"?: string | null,"id"?: never,"kind"?: string,"model"?: string | null,"payload"?: NonNullable<Json>,"plant_id"?: string,"reply_to"?: number | null,"role"?: string,"tokens_in"?: number | null,"tokens_out"?: number | null,"trigger"?: string | null
+                  }
+                  Relationships: [
+                    {
+      foreignKeyName: "chat_messages_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "chat_unread_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "chat_messages_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "plant_mood_v"
+      referencedColumns: ["plant_id"]
+    },{
       foreignKeyName: "chat_messages_plant_id_fkey"
       columns: ["plant_id"]
 isOneToOne: false
@@ -71,6 +241,18 @@ isOneToOne: true
       foreignKeyName: "devices_plant_id_fkey"
       columns: ["plant_id"]
 isOneToOne: true
+      referencedRelation: "chat_unread_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "devices_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: true
+      referencedRelation: "plant_mood_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "devices_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: true
       referencedRelation: "plant_status_v"
       referencedColumns: ["plant_id"]
     },{
@@ -95,6 +277,50 @@ isOneToOne: true
                   Relationships: [
                     
                   ]
+                },"insights": {
+                  Row: {
+                    "body": string,"created_at": string,"id": number,"kind": string,"message_id": number | null,"period_end": string,"period_start": string,"plant_id": string,"read_at": string | null,"title": string
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "body": string,"created_at"?: string,"id"?: never,"kind": string,"message_id"?: number | null,"period_end": string,"period_start": string,"plant_id": string,"read_at"?: string | null,"title": string
+                  }
+                  Update: {
+                    "body"?: string,"created_at"?: string,"id"?: never,"kind"?: string,"message_id"?: number | null,"period_end"?: string,"period_start"?: string,"plant_id"?: string,"read_at"?: string | null,"title"?: string
+                  }
+                  Relationships: [
+                    {
+      foreignKeyName: "insights_message_id_fkey"
+      columns: ["message_id"]
+isOneToOne: false
+      referencedRelation: "chat_messages"
+      referencedColumns: ["id"]
+    },{
+      foreignKeyName: "insights_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "chat_unread_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "insights_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "plant_mood_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "insights_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "plant_status_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "insights_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "plants"
+      referencedColumns: ["id"]
+    }
+                  ]
                 },"plant_profiles": {
                   Row: {
                     "care_notes": string,"common_name": string,"id": string,"scientific_name": string,"sources": (string)[],"thresholds": NonNullable<Json>
@@ -111,14 +337,14 @@ isOneToOne: true
                   ]
                 },"plants": {
                   Row: {
-                    "created_at": string,"id": string,"location": string | null,"nickname": string,"owner_id": string,"profile_id": string,"threshold_overrides": NonNullable<Json>,"timezone": string
+                    "chat_last_read_id": number | null,"created_at": string,"id": string,"location": string | null,"nickname": string,"owner_id": string,"profile_id": string,"threshold_overrides": NonNullable<Json>,"timezone": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "created_at"?: string,"id"?: string,"location"?: string | null,"nickname"?: string,"owner_id": string,"profile_id": string,"threshold_overrides"?: NonNullable<Json>,"timezone"?: string
+                    "chat_last_read_id"?: number | null,"created_at"?: string,"id"?: string,"location"?: string | null,"nickname"?: string,"owner_id": string,"profile_id": string,"threshold_overrides"?: NonNullable<Json>,"timezone"?: string
                   }
                   Update: {
-                    "created_at"?: string,"id"?: string,"location"?: string | null,"nickname"?: string,"owner_id"?: string,"profile_id"?: string,"threshold_overrides"?: NonNullable<Json>,"timezone"?: string
+                    "chat_last_read_id"?: number | null,"created_at"?: string,"id"?: string,"location"?: string | null,"nickname"?: string,"owner_id"?: string,"profile_id"?: string,"threshold_overrides"?: NonNullable<Json>,"timezone"?: string
                   }
                   Relationships: [
                     {
@@ -128,6 +354,20 @@ isOneToOne: false
       referencedRelation: "plant_profiles"
       referencedColumns: ["id"]
     }
+                  ]
+                },"push_subscriptions": {
+                  Row: {
+                    "created_at": string,"disabled_at": string | null,"id": number,"keys": NonNullable<Json>,"last_seen_at": string,"owner_id": string,"platform": string,"token": string
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "created_at"?: string,"disabled_at"?: string | null,"id"?: never,"keys"?: NonNullable<Json>,"last_seen_at"?: string,"owner_id"?: string,"platform": string,"token": string
+                  }
+                  Update: {
+                    "created_at"?: string,"disabled_at"?: string | null,"id"?: never,"keys"?: NonNullable<Json>,"last_seen_at"?: string,"owner_id"?: string,"platform"?: string,"token"?: string
+                  }
+                  Relationships: [
+                    
                   ]
                 },"readings": {
                   Row: {
@@ -207,6 +447,56 @@ isOneToOne: false
       referencedColumns: ["device_id"]
     }
                   ]
+                },"reminders": {
+                  Row: {
+                    "cancelled_at": string | null,"created_at": string,"due_at": string,"id": number,"kind": string,"plant_id": string,"sent_at": string | null,"sent_message_id": number | null,"source_message_id": number | null
+                  }
+                  ComputedFields: never
+                  Insert: {
+                    "cancelled_at"?: string | null,"created_at"?: string,"due_at": string,"id"?: never,"kind": string,"plant_id": string,"sent_at"?: string | null,"sent_message_id"?: number | null,"source_message_id"?: number | null
+                  }
+                  Update: {
+                    "cancelled_at"?: string | null,"created_at"?: string,"due_at"?: string,"id"?: never,"kind"?: string,"plant_id"?: string,"sent_at"?: string | null,"sent_message_id"?: number | null,"source_message_id"?: number | null
+                  }
+                  Relationships: [
+                    {
+      foreignKeyName: "reminders_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "chat_unread_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "reminders_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "plant_mood_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "reminders_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "plant_status_v"
+      referencedColumns: ["plant_id"]
+    },{
+      foreignKeyName: "reminders_plant_id_fkey"
+      columns: ["plant_id"]
+isOneToOne: false
+      referencedRelation: "plants"
+      referencedColumns: ["id"]
+    },{
+      foreignKeyName: "reminders_sent_message_id_fkey"
+      columns: ["sent_message_id"]
+isOneToOne: false
+      referencedRelation: "chat_messages"
+      referencedColumns: ["id"]
+    },{
+      foreignKeyName: "reminders_source_message_id_fkey"
+      columns: ["source_message_id"]
+isOneToOne: false
+      referencedRelation: "chat_messages"
+      referencedColumns: ["id"]
+    }
+                  ]
                 },"rollup_late_checked": {
                   Row: {
                     "reading_id": number
@@ -264,7 +554,29 @@ isOneToOne: true
                 }
           }
           Views: {
-            "plant_status_v": {
+            "chat_unread_v": {
+                  Row: {
+                    "first_unread_id": number | null,"last_read_id": number | null,"plant_id": string,"unread_count": number | null
+                  }
+                  ComputedFields: never
+                  Insert: {
+                           "first_unread_id"?: never,"last_read_id"?: number | null,"plant_id"?: string | null,"unread_count"?: never
+                         }
+                        Update: {
+                           "first_unread_id"?: never,"last_read_id"?: number | null,"plant_id"?: string | null,"unread_count"?: never
+                         }
+                        Relationships: [
+                    
+                  ]
+                },"plant_mood_v": {
+                  Row: {
+                    "based_on_reading_at": string | null,"computed_at": string | null,"detail": string | null,"headline": string | null,"in_quiet_hours": boolean | null,"metric": string | null,"mood": string | null,"plant_id": string,"since": string | null
+                  }
+                  ComputedFields: never
+                  Relationships: [
+                    
+                  ]
+                },"plant_status_v": {
                   Row: {
                     "computed_at": string | null,"device_id": string | null,"device_status": string | null,"humidity_label": string | null,"humidity_status": string | null,"issues": (string)[] | null,"latest_reading_at": string | null,"light_label": string | null,"light_status": string | null,"overall": string | null,"overall_label": string | null,"plant_id": string,"soil_calibrated": boolean | null,"soil_label": string | null,"soil_status": string | null,"summary": string | null,"temperature_label": string | null,"temperature_status": string | null
                   }
@@ -335,22 +647,49 @@ isOneToOne: false
                 }
           }
           Functions: {
-            "apply_retention":
+            "agent_due_plants":
+{ Args: { "p_now"?: string }; Returns: {
+              "based_on_reading_at": string,"check_in_mode": string,"detail": string,"due_reminder_ids": (number)[],"has_messages": boolean,"headline": string,"held_needs": (string)[],"in_quiet_hours": boolean,"last_by_trigger": Json,"last_care_at": string,"last_mood": string,"last_mood_since": string,"local_now": string,"mood": string,"mood_metric": string,"mood_since": string,"nickname": string,"notify_care": boolean,"notify_morning": boolean,"notify_weekly_insight": boolean,"owner_id": string,"plant_id": string,"quiet_end": string,"quiet_start": string,"show_on_lock_screen": boolean,"timezone": string
+            }[]
+                           },
+"agent_quiet_at":
+{ Args: { "p_now": string,"p_plant_id": string }; Returns: boolean
+                           },
+"agent_tick_claim":
+{ Args: { "p_plant_id": string,"p_seconds"?: number }; Returns: boolean
+                           },
+"agent_tick_release":
+{ Args: { "p_plant_id": string }; Returns: undefined
+                           },
+"apply_retention":
 { Args: Record<PropertyKey, never>; Returns: undefined
+                           },
+"care_event_label":
+{ Args: { "p_at": string,"p_kinds": (string)[],"p_timezone": string }; Returns: string
+                           },
+"care_log_apply":
+{ Args: { "p_idempotency_key"?: string,"p_kinds": (string)[],"p_note"?: string,"p_occurred_at"?: string,"p_owner_id": string,"p_plant_id": string,"p_source"?: string,"p_source_message_id"?: number }; Returns: Json
+                           },
+"care_overview":
+{ Args: { "p_plant_id": string }; Returns: Json
                            },
 "chat_admit":
 { Args: { "p_content": string,"p_owner_id": string,"p_plant_id": string }; Returns: {
               "based_on_reading_at": string | null,
 "content": string,
 "created_at": string,
+"dedupe_key": string | null,
 "error": string | null,
 "id": number,
+"kind": string,
 "model": string | null,
+"payload": NonNullable<Json>,
 "plant_id": string,
 "reply_to": number | null,
 "role": string,
 "tokens_in": number | null,
-"tokens_out": number | null
+"tokens_out": number | null,
+"trigger": string | null
             }
                           SetofOptions: {
         from: "*"
@@ -369,6 +708,28 @@ isOneToOne: false
 "in_middle_half":
 { Args: { "t": Json,"v": number }; Returns: boolean
                            },
+"mark_chat_read":
+{ Args: { "p_message_id": number,"p_plant_id": string }; Returns: number
+                           },
+"mark_insight_read":
+{ Args: { "p_insight_id": number }; Returns: {
+              "body": string,
+"created_at": string,
+"id": number,
+"kind": string,
+"message_id": number | null,
+"period_end": string,
+"period_start": string,
+"plant_id": string,
+"read_at": string | null,
+"title": string
+            }
+                          SetofOptions: {
+        from: "*"
+        to: "insights"
+        isOneToOne: true
+        isSetofReturn: false
+      } },
 "rebuild_daily_for_timezone":
 { Args: { "p_device_id": string }; Returns: undefined
                            },
@@ -378,6 +739,41 @@ isOneToOne: false
 "refresh_rollups":
 { Args: Record<PropertyKey, never>; Returns: undefined
                            },
+"register_push":
+{ Args: { "p_keys"?: Json,"p_platform": string,"p_token": string }; Returns: {
+              "created_at": string,
+"disabled_at": string | null,
+"id": number,
+"keys": NonNullable<Json>,
+"last_seen_at": string,
+"owner_id": string,
+"platform": string,
+"token": string
+            }
+                          SetofOptions: {
+        from: "*"
+        to: "push_subscriptions"
+        isOneToOne: true
+        isSetofReturn: false
+      } },
+"reminder_set":
+{ Args: { "p_due_at": string,"p_idempotency_key"?: string,"p_kind"?: string,"p_owner_id": string,"p_plant_id": string,"p_source_message_id": number }; Returns: {
+              "cancelled_at": string | null,
+"created_at": string,
+"due_at": string,
+"id": number,
+"kind": string,
+"plant_id": string,
+"sent_at": string | null,
+"sent_message_id": number | null,
+"source_message_id": number | null
+            }
+                          SetofOptions: {
+        from: "*"
+        to: "reminders"
+        isOneToOne: true
+        isSetofReturn: false
+      } },
 "rollup_aggregate":
 { Args: { "p_device_ids": (string)[],"p_ends": (string)[],"p_starts": (string)[] }; Returns: {
               "bucket_start": string,"device_id": string,"humidity_pct_avg": number,"humidity_pct_max": number,"humidity_pct_min": number,"humidity_pct_n": number,"lux_avg": number,"lux_max": number,"lux_min": number,"lux_n": number,"n": number,"soil_raw_avg": number,"soil_raw_counts": (number)[],"soil_raw_max": number,"soil_raw_min": number,"soil_raw_n": number,"soil_raw_values": (number)[],"temperature_c_avg": number,"temperature_c_max": number,"temperature_c_min": number,"temperature_c_n": number
@@ -403,6 +799,9 @@ isOneToOne: false
                            },
 "threshold_status":
 { Args: { "t": Json,"v": number }; Returns: string
+                           },
+"unregister_push":
+{ Args: { "p_token": string }; Returns: boolean
                            },
 "valid_threshold_overrides":
 { Args: { "o": Json }; Returns: boolean

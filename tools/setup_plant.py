@@ -23,7 +23,7 @@ import httpx
 PROFILE_ID = "spathiphyllum"
 DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,31}$")
 RESERVED_IDS = {"olvar-gateway"}
-DEFAULT_GATEWAY_ID = "olvar-gw"  # same default as olvar_gateway.config
+DEFAULT_GATEWAY_ID = "olvar-gw"
 PASSWD_FILE = "/etc/mosquitto/passwd"
 MIGRATIONS_HINT = "apply the migrations first: supabase db push --remote (see docs/DEPLOY.md)"
 
@@ -163,8 +163,6 @@ def ensure_device(api: Api, device_id: str, owner_id: str, plant_id: str) -> Non
             f"the plant is already linked to device {others[0]['id']}; v1 supports one device per "
             "plant (see docs/RUNBOOK.md, 'Replace the ESP32')"
         )
-    # Only these three columns: the gateway may have created the row already, and calibration
-    # must survive.
     api.rest(
         "POST",
         "devices",
@@ -180,8 +178,6 @@ def ensure_gateway(api: Api, gateway_id: str, owner_id: str) -> None:
     )
     if existing and existing[0].get("owner_id") not in (None, owner_id):
         raise SetupError(f"gateway {gateway_id} already belongs to another user")
-    # Only id and owner_id: version, buffer_depth and last_seen_at stay the heartbeat's. The
-    # heartbeat never sends owner_id, so it cannot change or clear this.
     api.rest(
         "POST",
         "gateways",

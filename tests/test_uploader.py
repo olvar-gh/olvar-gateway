@@ -57,7 +57,7 @@ class FakePostgrest:
             return httpx.Response(status, json=body)
         rows = json.loads(request.content)
         if request.url.path == "/rest/v1/readings":
-            if any(r["seq"] in self.bad_seqs for r in rows):  # one statement: all or nothing
+            if any(r["seq"] in self.bad_seqs for r in rows):
                 return httpx.Response(
                     400, json={"code": "23514", "message": 'new row violates check constraint "x"'}
                 )
@@ -127,7 +127,7 @@ def test_delivers_and_acks(server, outbox, uploader):
     assert uploader.step() == IDLE_DELAY_S
     assert outbox.depth() == 0
     assert len(server.stored) == 3
-    assert uploader.step() == IDLE_DELAY_S  # empty outbox: idle tick, no request
+    assert uploader.step() == IDLE_DELAY_S
     assert len(server.requests) == 1
 
 
@@ -206,12 +206,10 @@ def test_request_wide_failures_never_dead_letter(
     assert outbox.dead_letter_count() == 0
     assert outbox.last_error().startswith(f"{error_class} {status}")
     assert uploader.last_error == outbox.last_error()
-    # one request per step: no bisection for request-wide errors
     assert len(server.requests) == 3
-    # one ERROR per error-class change, not per attempt
     assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 1
 
-    server.fail = None  # key rotated / grant fixed
+    server.fail = None
     uploader.step()
     assert outbox.depth() == 0
     assert len(server.stored) == 4
@@ -227,7 +225,7 @@ def test_one_bad_row_is_isolated_by_bisection(server, outbox, uploader):
     dead = outbox._db.execute("SELECT seq, reason FROM dead_letter").fetchall()
     assert dead == [(7, '23514: new row violates check constraint "x"')]
     assert sorted(k[2] for k in server.stored) == [0, 1, 2, 3, 4, 5, 6, 8, 9]
-    assert len(server.requests) <= 1 + 2 * 4  # log2(10) levels, two halves each
+    assert len(server.requests) <= 1 + 2 * 4
 
 
 def test_bisection_aborts_on_request_wide_error(server, writer):
@@ -287,8 +285,6 @@ def test_device_upsert_sends_climate_sensor_only_when_given(server, writer, valu
 
 
 def test_heartbeat(server, writer):
-    # No owner_id: with merge-duplicates the heartbeat updates only the columns it sends, so the
-    # owner claimed by tools/setup_plant.py is never changed or cleared.
     assert writer.heartbeat("olvar-gw", "0.1.0", 12).ok
     [req] = server.requests
     assert req.url.path == "/rest/v1/gateways"
@@ -312,7 +308,7 @@ def test_heartbeat_auth_failure_is_retryable(server, writer):
 def test_backoff_stays_capped_after_very_long_outage(server, outbox, uploader):
     fill(outbox, 1)
     server.fail = (503, None)
-    uploader._failures = 5000  # days of failures: 2**5000 would overflow a float
+    uploader._failures = 5000
     assert uploader.step() == BACKOFF_MAX_S
     assert outbox.depth() == 1
     server.fail = None

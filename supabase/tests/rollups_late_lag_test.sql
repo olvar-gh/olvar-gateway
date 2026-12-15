@@ -1,6 +1,3 @@
--- pgTAP: late_rows_ignored stays exact for rows received inside the 2-minute watermark lag around apply_retention().
--- now() is fixed for the whole transaction; "an hour later" is simulated by moving received_at and the watermark
--- back by one hour.
 begin;
 create extension if not exists pgtap with schema extensions;
 select plan(14);
@@ -12,7 +9,6 @@ insert into public.plants (id, owner_id, profile_id, timezone) values
 insert into public.devices (id, owner_id, plant_id) values
   ('ll-dev', '33333333-3333-4333-8333-333333333333', 'aaaaaaaa-0000-4000-8000-0000000000c1');
 
--- +05:30: cut = floor_hour(local midnight of today - 90) = midnight - 30 min, so local day d straddles the cut
 create temp table lx as
   select m - interval '30 minutes' as cut, m as midnight, (m at time zone 'Asia/Kolkata')::date - 1 as d
   from (select ((now() at time zone 'Asia/Kolkata')::date - 90)::timestamp at time zone 'Asia/Kolkata' as m) s;
@@ -22,7 +18,6 @@ create function pg_temp.an_hour_later() returns void language sql as $$
   update public.rollup_state set processed_until = processed_until - interval '1 hour';
 $$;
 
--- First retention: no seal yet. Both rows arrive inside the lag window; 30 is on day d after the cut.
 update public.rollup_state set processed_until = now() - interval '30 minutes';
 insert into public.readings (device_id, recorded_at, received_at, boot_id, seq, uptime_ms, temperature_c)
 select 'll-dev', lx.midnight - interval '5 hours', now() - interval '1 minute', 'ffff0001', 0, 0, 10 from lx
@@ -43,8 +38,6 @@ select is((select count(*)::int from public.rollup_late_checked c
            join public.readings r on r.id = c.reading_id where r.device_id = 'll-dev'), 0,
           'refresh clears checked ids once the watermark has passed them');
 
--- Second retention: the day is sealed. Late rows arrive inside the lag window: one before sealed_before (retention
--- deletes it in this same run) and one on the straddling day after the cut (kept).
 insert into public.readings (device_id, recorded_at, received_at, boot_id, seq, uptime_ms, temperature_c)
 select 'll-dev', lx.midnight - interval '4 hours', now() - interval '1 minute', 'ffff0002', 0, 0, 99 from lx
 union all
@@ -58,8 +51,6 @@ select is((select late_rows_ignored from public.rollup_seals where device_id = '
 select results_eq($$select n, temperature_c_avg from public.readings_daily, lx where device_id = 'll-dev' and bucket = lx.d$$,
                   $$values (2, 20::real)$$, 'the sealed day is unchanged');
 
--- A late row committed after retention whose received_at falls in that run's lag window (its upload transaction
--- started earlier) was not seen by retention, so the next refresh must still count it.
 insert into public.readings (device_id, recorded_at, received_at, boot_id, seq, uptime_ms, temperature_c)
 select 'll-dev', lx.cut + interval '25 minutes', now() - interval '1 minute', 'ffff0003', 0, 0, 99 from lx;
 

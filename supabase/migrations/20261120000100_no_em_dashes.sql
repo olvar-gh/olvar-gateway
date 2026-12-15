@@ -1,15 +1,8 @@
--- No em dashes (U+2014) in any user-visible text (owner request, 2026-11-20): plant_status_v.summary is redefined
--- with colons, and plant replies already stored in chat_messages get theirs replaced.
--- Applied migrations are never edited; this one supersedes the summary texts of 20261116000300.
 
--- Same rule as the chat function's stripEmDashes(): a spaced dash becomes a comma, a bare one a hyphen. Neither
--- makes the text longer, so the 2000-character check still holds. User messages are the owner's own words.
 update public.chat_messages
 set content = pg_catalog.replace(pg_catalog.replace(content, ' ' || U&'\2014' || ' ', ', '), U&'\2014', '-')
 where role = 'plant' and pg_catalog.strpos(content, U&'\2014') > 0;
 
--- plant_status_v: identical to 20261116000300 except the summary texts (": " instead of an em dash). Same columns,
--- so "create or replace" keeps the grants and security_invoker.
 create or replace view public.plant_status_v with (security_invoker = true) as
 with base as (
   select p.id as plant_id, d.id as device_id, d.status as device_status, p.timezone,

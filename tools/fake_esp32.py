@@ -109,7 +109,6 @@ class Firmware:
             failed = self.rng.choice(["temperature_c", "humidity_pct", "lux", "soil_raw"])
             payload[failed] = None
             if failed in ("temperature_c", "humidity_pct"):
-                # One SHT31 read gives both values, so they fail together.
                 payload["temperature_c"] = payload["humidity_pct"] = None
         self.seq += 1
         return payload

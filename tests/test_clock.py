@@ -29,7 +29,7 @@ def test_unsynced_until_flag_exists(tmp_path):
     clock = make(tmp_path, fake)
     stamp = clock.now()
     assert not stamp.synced
-    assert stamp.wall == T0  # best-effort wall is kept for the 'unsynced' fallback
+    assert stamp.wall == T0
     assert stamp.mono_ns == fake.mono
     assert stamp.pi_boot_id == "boot-a"
 
@@ -41,10 +41,10 @@ def test_backfill_same_boot_after_sync(tmp_path):
     fake = Fake()
     clock = make(tmp_path, fake)
     held = clock.now()
-    assert clock.backfill(held.mono_ns, held.pi_boot_id) is None  # not synced yet
+    assert clock.backfill(held.mono_ns, held.pi_boot_id) is None
 
     fake.advance(90)
-    fake.wall = datetime(2026, 11, 20, 8, 0, tzinfo=UTC)  # NTP corrects the wall clock
+    fake.wall = datetime(2026, 11, 20, 8, 0, tzinfo=UTC)
     (tmp_path / "synchronized").touch()
     assert clock.backfill(held.mono_ns, held.pi_boot_id) == fake.wall - timedelta(seconds=90)
 
@@ -68,7 +68,7 @@ def test_sync_during_sampling_yields_unsynced_stamp(tmp_path):
     flag = tmp_path / "synchronized"
 
     def wall_then_sync():
-        flag.touch()  # first NTP sync lands right after the stale wall time is read
+        flag.touch()
         return T0
 
     clock = Clock(sync_flag=flag, boot_id="boot-a", wall=wall_then_sync, mono_ns=lambda: 1)

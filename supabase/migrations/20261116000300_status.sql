@@ -1,12 +1,4 @@
--- Derived plant status (docs/PLAN.md §5.6, decision D8) and Timeline offline periods (decision D14).
--- Everything here is security invoker: callers see only the plants, devices and readings that RLS lets them see.
--- The summary texts below are superseded by 20261120000100_no_em_dashes.sql. Their em dashes are spelled U&'\2014'
--- (2026-11-20) so the repo holds no U+2014 character; the strings, and so this applied migration, are unchanged.
 
--- ---------------------------------------------------------------------------------------------------------------
--- effective_thresholds(plant_id): profile thresholds deep-merged per metric with plants.threshold_overrides.
--- An override replaces only the level keys it names; the other levels of that metric keep the profile values.
--- ---------------------------------------------------------------------------------------------------------------
 create function public.effective_thresholds(p_plant_id uuid) returns jsonb
   language sql stable security invoker set search_path = '' as $$
   select coalesce(pg_catalog.jsonb_object_agg(m.metric,
@@ -20,9 +12,6 @@ create function public.effective_thresholds(p_plant_id uuid) returns jsonb
   where p.id = p_plant_id
   group by p.id $$;
 
--- threshold_status(value, bands): < critical_low → critical_low; < low → low; > critical_high → critical_high;
--- > high → high; otherwise ok (values between low and ok_low, or ok_high and high, are ok but never "great").
--- A missing level key never matches. Null value → unknown.
 create function public.threshold_status(v double precision, t jsonb) returns text
   language sql immutable parallel safe set search_path = '' as $$
   select case
@@ -33,29 +22,11 @@ create function public.threshold_status(v double precision, t jsonb) returns tex
     when v > (t ->> 'high')::double precision then 'high'
     else 'ok' end $$;
 
--- in_middle_half(value, bands): value lies in the middle half of [ok_low, ok_high] (the "great" rule).
 create function public.in_middle_half(v double precision, t jsonb) returns boolean
   language sql immutable parallel safe set search_path = '' as $$
   select v between (t ->> 'ok_low')::double precision + ((t ->> 'ok_high')::double precision - (t ->> 'ok_low')::double precision) / 4
                and (t ->> 'ok_high')::double precision - ((t ->> 'ok_high')::double precision - (t ->> 'ok_low')::double precision) / 4 $$;
 
--- ---------------------------------------------------------------------------------------------------------------
--- plant_status_v: the status pill, one row per plant the caller can see. Rules (thresholds in §2.8):
---   no device or no reading ever → no_data; latest reading > 180 s old or device status 'offline' → offline;
---   temperature / humidity: median of the last 30 min; humidity "high" only if every reading of the last 12 h is
---     above high and those readings cover the 12 h continuously (see "sustained" below);
---   light: daytime (08:00–18:00 in plants.timezone) mean of the last 24 h for the low side; the max 10-min median of
---     the last 24 h for the high side (high side wins when both apply at the same severity);
---   soil: median soil_pct of the last 10 min (same formula as readings_v); unknown while uncalibrated; "high" only if
---     every reading of the last 48 h is above high and those readings cover the 48 h continuously;
---   sustained = first reading within 10 min of the window start, last within 15 min of now, and no gap > 15 min
---     between consecutive readings (an outage gives no evidence for the persistence rules);
---   critical_high (only via overrides for humidity / soil) has no persistence rule;
---   any critical_* → in_trouble; any low/high → needs_attention; all known metrics ok and inside the middle half of
---     their ok band → great; else okay. Unknown metrics never raise severity.
--- Only 'ntp'/'backfilled' readings at or before now() count (a future timestamp never hides an outage).
--- Windows end at now(); computed_at = now().
--- ---------------------------------------------------------------------------------------------------------------
 create view public.plant_status_v with (security_invoker = true) as
 with base as (
   select p.id as plant_id, d.id as device_id, d.status as device_status, p.timezone,
@@ -219,16 +190,6 @@ select o.plant_id, o.device_id, o.latest_reading_at, o.device_status, coalesce(o
        o.computed_at
 from ov o;
 
--- ---------------------------------------------------------------------------------------------------------------
--- device_offline_periods: Timeline offline periods from gaps > 180 s between consecutive raw readings (D14).
--- Uses the readings in [p_from, p_to] plus the last one before p_from and the first one after p_to, so gaps that
--- cross the window edges are clipped to it (a gap across midnight appears in both days). A gap yields
--- (prev + 60 s, next); cause is device_restart when boot_id changed across it. The trailing gap from the last
--- reading is ongoing when now() is more than 180 s after that reading; it ends at least(now(), p_to) and is clipped
--- like any other gap, so an outage that began just before p_to still shows in that window. Readings dated after
--- now() are ignored (same rule as plant_status_v). Only 'ntp'/'backfilled' rows. Window ≤ 7 days. Security invoker, so a
--- device the caller cannot see has no readings and returns nothing; so does a window beyond the 90-day retention.
--- ---------------------------------------------------------------------------------------------------------------
 create function public.device_offline_periods(p_device_id text, p_from timestamptz, p_to timestamptz)
   returns table (started_at timestamptz, ended_at timestamptz, duration_s integer, cause text, ongoing boolean)
   language plpgsql stable security invoker set search_path = '' as $$
@@ -240,7 +201,6 @@ begin
     raise exception 'window longer than 7 days' using errcode = '22023';
   end if;
   return query
-  -- readings dated after now() (clock errors) are ignored, so they can neither close nor extend an outage
   with pts as (
     (select r.recorded_at, r.boot_id from public.readings r
      where r.device_id = p_device_id and r.clock_source in ('ntp', 'backfilled') and r.recorded_at <= now()
@@ -280,9 +240,6 @@ begin
   order by 1;
 end $$;
 
--- ---------------------------------------------------------------------------------------------------------------
--- Grants: nothing to anon; the helpers are executable by the roles that read the view (security invoker).
--- ---------------------------------------------------------------------------------------------------------------
 revoke all on public.plant_status_v from public, anon, authenticated;
 revoke all on function public.effective_thresholds(uuid), public.threshold_status(double precision, jsonb),
   public.in_middle_half(double precision, jsonb), public.device_offline_periods(text, timestamptz, timestamptz)

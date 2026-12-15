@@ -13,9 +13,7 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/olvar-gateway/venv/bin/python -m olvar_gateway run
 Restart=on-failure
 RestartSec=10
-# Exit status 2 is a configuration error; restarting cannot fix it.
 RestartPreventExitStatus=2
-# The service flushes the outbox for up to 10 s after SIGTERM.
 TimeoutStopSec=30
 StateDirectory=olvar-gateway
 StateDirectoryMode=0750
