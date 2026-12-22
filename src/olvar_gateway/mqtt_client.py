@@ -17,7 +17,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from typing import Final
+from typing import Final, cast
 
 import paho.mqtt.client as mqtt
 from paho.mqtt.enums import CallbackAPIVersion
@@ -136,7 +136,7 @@ class MqttClient:
     def _on_message(self, client: mqtt.Client, userdata: object, msg: mqtt.MQTTMessage) -> None:
         for attempt in range(1, INTAKE_ATTEMPTS + 1):
             try:
-                self._handler(msg.topic, msg.payload, bool(msg.retain))
+                self._handler(msg.topic, cast(bytes, msg.payload), bool(msg.retain))
             except Exception:
                 log.exception(
                     "intake failed for %s (attempt %d/%d)", msg.topic, attempt, INTAKE_ATTEMPTS
