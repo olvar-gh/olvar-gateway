@@ -11,5 +11,5 @@ Report a vulnerability privately through the **Report a vulnerability** button o
 
 ## Secrets
 
-Secrets belong only in the env files, Edge Function secrets and Supabase Vault described in
-[docs/DEPLOY.md](docs/DEPLOY.md) and must never be committed.
+Deployment secrets go in the env files, Edge Function secrets and Supabase Vault described in
+[docs/DEPLOY.md](docs/DEPLOY.md). Never commit a secret.
