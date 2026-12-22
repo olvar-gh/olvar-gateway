@@ -12,7 +12,8 @@ Tools, the local stack and the release rules are in [docs/DEVELOPMENT.md](docs/D
 
 ## Checks
 
-A task is done when these pass. They are the commands CI (`.github/workflows/ci.yml`) runs, in the same order:
+A task is done when these pass. They are the local equivalents of the CI steps (`.github/workflows/ci.yml`), in the
+same order:
 
 ```sh
 uv sync --locked
@@ -31,7 +32,9 @@ python3 tools/no_comments.py
 git grep -I -n -F -e $'\xe2\x80\x94' -e $'\xc2\xb7'
 ```
 
-The last command must print nothing. After changing a migration, regenerate `supabase/types/database.types.ts` as
+CI differs in two steps: it runs `supabase start -x studio,imgproxy,vector,logflare,mailpit,edge-runtime`, and it
+writes the generated types to a temporary file and diffs that file against `supabase/types/database.types.ts`. The
+last command must print nothing. After changing a migration, regenerate `supabase/types/database.types.ts` as
 described in docs/DEVELOPMENT.md. The end to end and installer checks that are not in CI are listed there too.
 
 ## Text rules
