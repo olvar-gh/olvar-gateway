@@ -11,7 +11,9 @@
       "./tools/lint/no_comments.ts"
     ],
     "rules": {
-      "tags": [],
+      "tags": [
+        "recommended"
+      ],
       "include": [
         "olvar/no-comments"
       ]

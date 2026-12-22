@@ -1,4 +1,3 @@
-// deno-lint-ignore no-import-prefix
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.119.0";
 import type { SupabaseEnv, VerifyUser } from "./auth.ts";
 

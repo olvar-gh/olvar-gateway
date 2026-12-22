@@ -113,6 +113,7 @@ supabase db reset --local
 supabase test db --local
 supabase gen types --lang typescript --local | diff -u supabase/types/database.types.ts -
 deno test --allow-net=127.0.0.1 supabase/functions tools/lint
+deno check supabase/functions tools/lint
 deno lint
 shellcheck deploy/*.sh deploy/test/*.sh
 python3 tools/no_comments.py

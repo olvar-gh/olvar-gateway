@@ -125,7 +125,7 @@ const QUIET = "quiet";
 async function quietAt(deps: TickDeps, plant: DuePlant, now: Date): Promise<boolean> {
   const at = deps.wallClock();
   if (Math.floor(at.getTime() / 60_000) === Math.floor(now.getTime() / 60_000)) return plant.in_quiet_hours;
-  return deps.store.quietAt(plant.plant_id, at);
+  return await deps.store.quietAt(plant.plant_id, at);
 }
 
 function holdForSummary(state: AgentState, plan: Plan): void {
