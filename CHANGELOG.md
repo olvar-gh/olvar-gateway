@@ -58,7 +58,6 @@ remain available. The MQTT contract and firmware are unchanged.
 - CI runs Deno tests across all functions and shared code, including stubbed push delivery.
 
 ### Fixed
-
 - New SQLite outbox and dead-letter tables omit SQL comments without changing their columns.
 - The Python checker requires static SQL and flags `--` and `/*` even inside quoted SQL text.
   Pass values containing these markers as bound parameters.
