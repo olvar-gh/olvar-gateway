@@ -59,6 +59,7 @@ jobs:
         with:
           deno-version: v2.9.9
       - run: deno test --allow-net=127.0.0.1 supabase/functions tools/lint
+      - run: deno check supabase/functions tools/lint
       - name: No comments in Deno TypeScript
         run: deno lint
 
