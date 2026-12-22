@@ -5,16 +5,7 @@ and versions follow [Semantic Versioning](https://semver.org/). Each release is 
 
 ## [Unreleased]
 
-### Fixed
-
-- New SQLite outbox and dead-letter tables omit SQL comments without changing their columns.
-- The Python checker requires static SQL and flags `--` and `/*` even inside quoted SQL text.
-  Pass values containing these markers as bound parameters.
-- The checker resolves class-private names in SQL statements and preserves Python UTF-8 byte
-  order marks under `--fix`. Files it cannot decode or parse fail the check without stopping the scan.
-- Plant replies and fallbacks count Unicode code points so text limits never split a surrogate pair.
-
-## [0.2.0] - 2026-12-14
+## [0.2.0] - 2026-12-22
 
 Agent space brings care and sensor updates into the plant conversation. Apply the additive migrations
 (`20261214000100_agent_core.sql`, `20261214000200_agent_mood_care.sql`, `20261214000300_agent_cron.sql`,
@@ -65,6 +56,15 @@ remain available. The MQTT contract and firmware are unchanged.
 - `chat` includes mood and recent care in replies and suggests quick actions. The request, reply envelope and
   rate limits stay compatible. All three functions have deterministic text when Claude is unavailable.
 - CI runs Deno tests across all functions and shared code, including stubbed push delivery.
+
+### Fixed
+
+- New SQLite outbox and dead-letter tables omit SQL comments without changing their columns.
+- The Python checker requires static SQL and flags `--` and `/*` even inside quoted SQL text.
+  Pass values containing these markers as bound parameters.
+- The checker resolves class-private names in SQL statements and preserves Python UTF-8 byte
+  order marks under `--fix`. Files it cannot decode or parse fail the check without stopping the scan.
+- Plant replies and fallbacks count Unicode code points so text limits never split a surrogate pair.
 
 ## [0.1.0] - 2026-11-20
 
