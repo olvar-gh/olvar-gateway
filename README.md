@@ -147,6 +147,7 @@ CI runs these checks on pull requests and pushes to `main`.
 uv sync --locked
 uv run ruff check .
 uv run ruff format --check .
+uv run mypy
 uv run pytest
 supabase start
 supabase db reset --local

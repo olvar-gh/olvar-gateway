@@ -16,7 +16,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, Protocol
 
 import httpx
 
@@ -228,6 +228,10 @@ class SupabaseWriter:
         return self._post(GATEWAYS_PATH, {"on_conflict": "id"}, MERGE_DUPLICATES, body)
 
 
+class ReadingsWriter(Protocol):
+    def upsert_readings(self, rows: Sequence[ReadingRow]) -> UploadResult: ...
+
+
 class Uploader:
     """One delivery attempt per `step()`; the caller sleeps for the returned delay (or less, when
     a new row arrives). Thread-unsafe by design: run it from the single uploader thread."""
@@ -235,7 +239,7 @@ class Uploader:
     def __init__(
         self,
         outbox: Outbox,
-        writer: SupabaseWriter,
+        writer: ReadingsWriter,
         clock: Clock,
         *,
         batch_size: int = BATCH_SIZE,

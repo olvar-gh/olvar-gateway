@@ -5,6 +5,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Each release is 
 
 ## [Unreleased]
 
+### Changed
+
+- CI type-checks the gateway package with mypy in strict mode.
+
 ## [0.2.0] - 2026-12-22
 
 Agent space brings care and sensor updates into the plant conversation. Apply the additive migrations

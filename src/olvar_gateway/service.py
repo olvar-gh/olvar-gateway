@@ -149,7 +149,7 @@ class Service:
         self._clock = clock
         self._gateway_id = gateway_id
         self._readings = DeviceFirstWriter(writer)
-        uploader_options = {"rng": rng} if rng is not None else {}
+        uploader_options: dict[str, Any] = {"rng": rng} if rng is not None else {}
         self._uploader = Uploader(outbox, self._readings, clock, **uploader_options)
         self._rng = rng or random.random
         self._device_failures = 0
@@ -315,7 +315,9 @@ class Service:
                     ),
                 )
             )
-        seen = {k: fields[k] for k in ("fw", "last_seen_at", "climate_sensor") if k in fields}
+        seen: dict[str, Any] = {
+            k: fields[k] for k in ("fw", "last_seen_at", "climate_sensor") if k in fields
+        }
         if seen:
             parts.append((seen, lambda: self._writer.upsert_device(device_id, **seen)))
         unsent: dict[str, Any] = {}

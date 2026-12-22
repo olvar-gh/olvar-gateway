@@ -107,6 +107,7 @@ commands, in the same order:
 uv sync --locked
 uv run ruff check .
 uv run ruff format --check .
+uv run mypy
 uv run pytest
 supabase start
 supabase db reset --local

@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Final
+from typing import Final, cast, overload
 
 from .clock import Clock, Stamp
 from .models import ReadingRow
@@ -59,6 +59,14 @@ CREATE TABLE IF NOT EXISTS dead_letter (
     dead_at_us INTEGER NOT NULL
 );
 """
+
+
+@overload
+def _to_us(value: datetime) -> int: ...
+
+
+@overload
+def _to_us(value: None) -> None: ...
 
 
 def _to_us(value: datetime | None) -> int | None:
@@ -247,11 +255,11 @@ class Outbox:
 
     def depth(self) -> int:
         with self._lock:
-            return self._db.execute("SELECT count(*) FROM outbox").fetchone()[0]
+            return cast(int, self._db.execute("SELECT count(*) FROM outbox").fetchone()[0])
 
     def dead_letter_count(self) -> int:
         with self._lock:
-            return self._db.execute("SELECT count(*) FROM dead_letter").fetchone()[0]
+            return cast(int, self._db.execute("SELECT count(*) FROM dead_letter").fetchone()[0])
 
     def last_error(self) -> str | None:
         """The most recent request-wide error still attached to a queued row."""

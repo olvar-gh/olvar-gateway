@@ -20,6 +20,7 @@ dev = [
     "pytest>=8.3",
     "ruff>=0.8",
     "jsonschema>=4.23",
+    "mypy>=2.5.0",
 ]
 
 [build-system]
@@ -44,3 +45,9 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+files = ["src"]
+untyped_calls_exclude = ["paho.mqtt.properties"]
