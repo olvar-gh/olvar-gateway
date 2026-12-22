@@ -62,6 +62,10 @@ described in docs/DEVELOPMENT.md. The end to end and installer checks that are n
   quoted identifiers and dollar quotes), TOML and YAML files. `--fix` removes them from Python, TOML and YAML only;
   SQL is report-only. A dollar-quoted body ends only at its own tag, and inside it any `--` or `/*` outside a
   single-quoted string is reported, so a function body can never hide a comment.
+- The CI checks accept less than the list above. In TypeScript they accept only `deno-lint-ignore`,
+  `deno-fmt-ignore`, `@ts-expect-error` and triple-slash references; in Python only a shebang on line 1,
+  `noqa: <code>` and `type: ignore[<code>]`; in SQL, TOML and YAML no comment at all. A comment about something that
+  cannot be changed fails CI in those files, so put that note in Markdown docs or the commit message instead.
 - Shell scripts and the deploy config files (`deploy/**/*.conf`, `.service`, `.nft`, `acl`, ignore files) are
   checked by review, not by CI.
 - Applied migrations may only lose comment text; statements never change. Prove it with `supabase db reset --local`,
