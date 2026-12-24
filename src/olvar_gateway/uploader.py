@@ -1,4 +1,4 @@
-"""Outbox → Supabase over PostgREST (docs/PLAN.md §5.3, §5.4, decision D16).
+"""Outbox → Supabase over PostgREST.
 
 `SupabaseWriter` makes the HTTP calls and classifies every failure. Only row-specific data errors
 (SQLSTATE class 22 or 23) are `permanent`; they are isolated by bisecting the batch. Everything

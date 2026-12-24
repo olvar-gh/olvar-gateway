@@ -1,6 +1,6 @@
 [Unit]
 Description=Olvar gateway (MQTT -> SQLite outbox -> Supabase)
-Documentation=https://github.com/olvar-gh/olvar-gateway/blob/main/docs/DEPLOY.md
+Documentation=https://github.com/olvar-gh/olvar-gateway
 Wants=network-online.target mosquitto.service
 After=network-online.target mosquitto.service
 

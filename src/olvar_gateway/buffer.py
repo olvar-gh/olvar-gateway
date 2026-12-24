@@ -1,4 +1,4 @@
-"""Durable SQLite outbox between MQTT and the uploader (docs/PLAN.md §5.3, §5.4).
+"""Durable SQLite outbox between MQTT and the uploader.
 
 Every valid reading is committed here before anything is sent. Rows are unique on
 (device_id, boot_id, seq), so a redelivered message is a no-op. Rows without a trustworthy

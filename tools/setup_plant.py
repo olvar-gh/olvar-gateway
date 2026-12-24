@@ -25,7 +25,7 @@ DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,31}$")
 RESERVED_IDS = {"olvar-gateway"}
 DEFAULT_GATEWAY_ID = "olvar-gw"
 PASSWD_FILE = "/etc/mosquitto/passwd"
-MIGRATIONS_HINT = "apply the migrations first: supabase db push --remote (see docs/DEPLOY.md)"
+MIGRATIONS_HINT = "apply the migrations first: supabase db push --remote"
 
 
 class SetupError(Exception):
@@ -161,7 +161,7 @@ def ensure_device(api: Api, device_id: str, owner_id: str, plant_id: str) -> Non
     if others:
         raise SetupError(
             f"the plant is already linked to device {others[0]['id']}; v1 supports one device per "
-            "plant (see docs/RUNBOOK.md, 'Replace the ESP32')"
+            "plant"
         )
     api.rest(
         "POST",

@@ -1,6 +1,6 @@
-"""MQTT intake → outbox → Supabase, device status and the gateway heartbeat (docs/PLAN.md §5.4).
+"""MQTT intake → outbox → Supabase, device status and the gateway heartbeat.
 
-Two threads, as in decision D3: paho's network thread runs `handle_message` (validate, stamp,
+Two threads: paho's network thread runs `handle_message` (validate, stamp,
 commit to the outbox), and one uploader thread owns every HTTP call (readings, device rows,
 heartbeat). They share only the outbox and a small dict of pending device updates.
 """

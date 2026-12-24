@@ -90,7 +90,7 @@ next=()
 if [[ -f $PASSWD_FILE ]]; then
   systemctl restart mosquitto
 else
-  next+=("create the MQTT users (docs/DEPLOY.md, step 'MQTT users'); Mosquitto starts after that")
+  next+=("create the MQTT users; Mosquitto starts after that")
 fi
 if grep -Eq '^[A-Z_]+=.*replace_me' "$ENV_FILE"; then
   next+=("fill in $ENV_FILE: sudo nano $ENV_FILE")

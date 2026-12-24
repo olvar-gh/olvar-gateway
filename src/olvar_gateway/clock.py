@@ -1,4 +1,4 @@
-"""Trustworthy time for readings (docs/PLAN.md §2.1, §5.3, §5.4).
+"""Trustworthy time for readings.
 
 The Pi has no RTC. Until systemd-timesyncd has synced once this boot, the wall clock may be the
 last saved time, so readings keep only a monotonic stamp plus the Pi's boot id and are backfilled

@@ -1,4 +1,4 @@
-"""MQTT 5 subscription to device telemetry and status (docs/PLAN.md §4, §5.4).
+"""MQTT 5 subscription to device telemetry and status.
 
 The gateway connects with a clean start and a session expiry of 0, so the broker keeps no queue
 for it while it is disconnected. Mosquitto does not tell a subscriber when a queued message was

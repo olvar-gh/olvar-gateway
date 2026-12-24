@@ -107,8 +107,7 @@ You need [uv](https://docs.astral.sh/uv/), Docker and the [Supabase CLI](https:/
 > [!NOTE]
 > The launcher in step 4 exists because a laptop has no systemd clock sync flag. A plain
 > `python -m olvar_gateway` would hold every reading until a clock sync that never comes. The seed owner is
-> `dev@olvar.local` with password `olvar-dev-password`; [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#talk-to-the-plant-locally)
-> shows how to serve the Edge Functions and chat with the plant locally without any provider key.
+> `dev@olvar.local` with password `olvar-dev-password`.
 
 ## Configuration
 
@@ -124,8 +123,7 @@ The gateway reads its settings from the environment: `.env` locally, `/etc/olvar
 | `OUTBOX_MAX_ROWS` | `100000` | Outbox size; beyond it the oldest rows are dropped |
 | `GATEWAY_ID`, `LOG_LEVEL` | `olvar-gw`, `INFO` | Heartbeat row id and log level |
 
-The Edge Functions are configured with secrets, all optional except the scheduler's. They are listed with their
-effect in section 10 of the [agent contract](contracts/agent.v1.md).
+The Edge Functions are configured with secrets, all optional except the scheduler's.
 
 | Secret | Without it |
 |---|---|
@@ -136,8 +134,7 @@ effect in section 10 of the [agent contract](contracts/agent.v1.md).
 
 > [!IMPORTANT]
 > In production the order is fixed: apply the migrations, then deploy the Edge Functions and their secrets, then
-> release the dashboard. CI never deploys. [docs/DEPLOY.md](docs/DEPLOY.md) walks through a Raspberry Pi 3B on
-> Raspberry Pi OS Lite 64-bit and a hosted Supabase project step by step.
+> release the dashboard. CI never deploys.
 
 ## Development
 
@@ -161,20 +158,13 @@ python3 tools/no_comments.py
 git grep -I -n -F -e $'\xe2\x80\x94' -e $'\xc2\xb7'
 ```
 
-The last command must print nothing. End to end tests, the installer test, generated types and releases are
-covered in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+The last command must print nothing.
 
 ## Documentation
 
 | Document | What it covers |
 |---|---|
-| [docs/DEPLOY.md](docs/DEPLOY.md) | Hosted Supabase and Raspberry Pi setup, and every later update |
-| [docs/RUNBOOK.md](docs/RUNBOOK.md) | Daily operations: health checks, passwords, keys, replacing the sensor, pausing the agent |
-| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Local stack, all checks, generated types, versions and releases |
-| [contracts/agent.v1.md](contracts/agent.v1.md) | Agent contract shared with the dashboard: tables, moods, care days, Edge Functions, push |
 | [contracts/telemetry.v1.schema.json](contracts/telemetry.v1.schema.json) | MQTT telemetry schema shared with the firmware, with [examples](contracts/examples) |
-| [docs/PLAN.md](docs/PLAN.md) | Design decisions, research and the original plan |
-| [CHANGELOG.md](CHANGELOG.md) | What each release changed |
 
 ## Project status and contributing
 
@@ -183,7 +173,7 @@ general product. Everything you need to build your own is public in the three re
 the app. Build one for your own plant, open an issue when something is unclear or broken, and send pull requests.
 
 Repository rules: no comments in code or configuration, and no em dashes or middle dots in any tracked text.
-CI enforces both; the full text is in [AGENTS.md](AGENTS.md).
+CI enforces both.
 
 ## License
 
