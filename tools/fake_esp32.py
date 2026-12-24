@@ -1,4 +1,4 @@
-"""A fake ESP32 that speaks the telemetry contract (docs/PLAN.md §4) over MQTT.
+"""A fake ESP32 that speaks the telemetry contract over MQTT.
 
     uv run python tools/fake_esp32.py --device-id olvar-fake --password olvar-dev \\
         --interval 1 --speed 600

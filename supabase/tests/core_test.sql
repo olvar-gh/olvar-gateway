@@ -40,9 +40,9 @@ select ok((select public.valid_threshold_overrides(thresholds)
            from public.plant_profiles where id = 'spathiphyllum'),
           'profile thresholds cover all four metrics in ascending order');
 select is((select (thresholds #>> '{soil_pct,low}')::numeric from public.plant_profiles where id = 'spathiphyllum'),
-          35::numeric, 'profile soil low threshold matches §2.8');
+          35::numeric, 'profile soil low threshold is 35');
 select is((select cardinality(sources) from public.plant_profiles where id = 'spathiphyllum'), 13,
-          'profile cites sources [45]-[57]');
+          'profile cites 13 sources');
 select ok(exists (select 1 from supabase_migrations.schema_migrations where version = '20261116000150'),
           'profile migration is recorded');
 update public.plant_profiles set common_name = 'changed' where id = 'spathiphyllum';

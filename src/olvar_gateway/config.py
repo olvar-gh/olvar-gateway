@@ -1,4 +1,4 @@
-"""Gateway settings from the environment (systemd EnvironmentFile on the Pi, docs/PLAN.md §5.4)."""
+"""Gateway settings from the environment (systemd EnvironmentFile on the Pi)."""
 
 from __future__ import annotations
 

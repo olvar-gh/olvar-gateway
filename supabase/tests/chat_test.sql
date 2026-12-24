@@ -39,7 +39,7 @@ select has_table('public', 'chat_messages', 'chat_messages exists');
 select columns_are('public', 'chat_messages', array['id', 'plant_id', 'role', 'content', 'created_at',
   'based_on_reading_at', 'reply_to', 'model', 'tokens_in', 'tokens_out', 'error',
   'kind', 'payload', 'trigger', 'dedupe_key'],
-  'chat_messages columns match §5.6 plus the agent columns');
+  'chat_messages has the chat and agent columns');
 select ok((select relrowsecurity from pg_class where oid = 'public.chat_messages'::regclass), 'RLS is enabled');
 select ok(exists(select 1 from pg_publication_tables
                  where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'chat_messages'),

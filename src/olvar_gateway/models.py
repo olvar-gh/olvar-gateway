@@ -1,4 +1,4 @@
-"""Telemetry payload contract (docs/PLAN.md §4, §5.3, §5.4).
+"""Telemetry payload contract.
 
 `parse_message` turns one MQTT telemetry message into a validated `Telemetry`;
 `to_row` turns it into a `ReadingRow` (the `readings` columns minus id/received_at).

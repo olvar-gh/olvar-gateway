@@ -1,4 +1,4 @@
-"""JSON-lines logging on stdout; journald captures and caps it (docs/PLAN.md §5.4)."""
+"""JSON-lines logging on stdout; journald captures and caps it."""
 
 from __future__ import annotations
 
