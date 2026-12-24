@@ -8,6 +8,8 @@ and versions follow [Semantic Versioning](https://semver.org/). Each release is 
 ### Changed
 
 - CI type-checks the gateway package with mypy in strict mode.
+- The plan drops its shipped task breakdown, outdated repository layout and original setup steps; DEPLOY.md now
+  carries the sensor placement and soil calibration guidance.
 
 ## [0.2.0] - 2026-12-22
 

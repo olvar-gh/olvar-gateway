@@ -1,4 +1,4 @@
-"""Device → Mosquitto → gateway → Supabase, with real processes (docs/PLAN.md §6, T8)."""
+"""Device → Mosquitto → gateway → Supabase, with real processes."""
 
 from __future__ import annotations
 

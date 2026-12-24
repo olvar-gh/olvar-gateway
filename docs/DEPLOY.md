@@ -397,6 +397,11 @@ In the ESP32's setup (see the firmware README), enter:
 | Username | `<device-id>` |
 | Password | the ESP32 password from B9 |
 
+**Sensor placement:**
+
+- BH1750 at leaf height, facing the window.
+- SHT31 (or the DHT11 fallback) out of direct sun and away from the wet soil surface.
+
 ### B12. Check that readings arrive
 
 Within two minutes of the ESP32 starting:
@@ -456,6 +461,11 @@ gateway revision, use the same Supabase project URL and publishable key, and set
 before exporting web if enabled. See the [dashboard deployment guide](https://github.com/olvar-gh/olvar-dashboard/blob/main/docs/DEPLOY.md).
 Sign in as the owner, check that earlier messages are visible and send a chat message. Verify Claude separately
 with the runbook if enabled. On a new installation, calibrate the soil probe after setup.
+
+**Soil calibration:** in the dashboard's Soil calibration screen,
+
+- capture the dry value when the plant needs water (top 2–3 cm of soil dry);
+- capture the wet value after a full watering has drained.
 
 ---
 
